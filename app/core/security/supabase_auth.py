@@ -10,8 +10,9 @@ logger = logging.getLogger(__name__)
 
 
 class SupabaseAuth:
-    _timeout = httpx.Timeout(6.0, connect=3.0, pool=2.0)
-    _request_deadline_seconds = 7.0
+    # Increased timeouts for Render deployment with potential network latency
+    _timeout = httpx.Timeout(15.0, connect=5.0, pool=3.0, read=12.0)
+    _request_deadline_seconds = 18.0
 
     def __init__(self) -> None:
         self._client: httpx.AsyncClient | None = None
