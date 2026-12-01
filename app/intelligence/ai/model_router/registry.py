@@ -43,24 +43,32 @@ def configured_models() -> list[ModelDefinition]:
     order = [item.strip().lower() for item in settings.llm_provider_order_raw.split(",") if item.strip()]
     # Priority: first in order gets highest priority (100), then 90, 80, etc.
     priorities = {provider: max(0, 100 - index * 10) for index, provider in enumerate(order)}
-    models = [
-        ModelDefinition(
-            model_id="bedrock-primary",
-            provider_id="bedrock",
-            provider_model_name=settings.bedrock_model,
-            display_name="AWS Bedrock Primary",
-            enabled="bedrock-primary" not in disabled and bool(settings.bedrock_model),
-            available=True,  # Force available - credentials are in .env
-            capabilities=frozenset({"general", "reasoning", "coding", "long_context", "creative"}),
-            allowed_workloads=frozenset({Workload.NORMAL_CHAT, Workload.SPECIALIST, Workload.SOFTWARE_ENGINEERING}),
-            context_window=200000,
-            supports_tools=True,
-            supports_streaming=True,
-            relative_speed=6,
-            relative_quality=9,
-            relative_cost=5,
-            priority=priorities.get("bedrock", 0),
-        ),
+    models: list[ModelDefinition] = []
+
+    # Add bedrock if model configured
+    if settings.bedrock_model and settings.bedrock_model.strip():
+        models.append(
+            ModelDefinition(
+                model_id="bedrock-primary",
+                provider_id="bedrock",
+                provider_model_name=settings.bedrock_model,
+                display_name="AWS Bedrock Primary",
+                enabled="bedrock-primary" not in disabled,
+                available=True,
+                capabilities=frozenset({"general", "reasoning", "coding", "long_context", "creative"}),
+                allowed_workloads=frozenset({Workload.NORMAL_CHAT, Workload.SPECIALIST, Workload.SOFTWARE_ENGINEERING}),
+                context_window=200000,
+                supports_tools=True,
+                supports_streaming=True,
+                relative_speed=6,
+                relative_quality=9,
+                relative_cost=5,
+                priority=priorities.get("bedrock", 0),
+            )
+        )
+
+    # OpenAI primary
+    models.append(
         ModelDefinition(
             model_id="openai-primary",
             provider_id="openai",
@@ -77,7 +85,11 @@ def configured_models() -> list[ModelDefinition]:
             relative_quality=9,
             relative_cost=6,
             priority=priorities.get("openai", 0),
-        ),
+        )
+    )
+
+    # NVIDIA Nemotron
+    models.append(
         ModelDefinition(
             model_id="nvidia-nemotron-3-ultra-550b-a55b",
             provider_id="nvidia",
@@ -96,7 +108,11 @@ def configured_models() -> list[ModelDefinition]:
             priority=priorities.get("nvidia", 0) - 10,
             tags=("hosted_nim", "nemotron"),
             metadata={"endpoint_class": "nvidia_developer_hosted", "latency_class": "high"},
-        ),
+        )
+    )
+
+    # Groq
+    models.append(
         ModelDefinition(
             model_id="groq-primary",
             provider_id="groq",
@@ -112,7 +128,11 @@ def configured_models() -> list[ModelDefinition]:
             relative_quality=8,
             relative_cost=2,
             priority=priorities.get("groq", 0),
-        ),
+        )
+    )
+
+    # Gemini
+    models.append(
         ModelDefinition(
             model_id="gemini-primary",
             provider_id="gemini",
@@ -129,9 +149,12 @@ def configured_models() -> list[ModelDefinition]:
             relative_quality=8,
             relative_cost=3,
             priority=priorities.get("gemini", 0),
-        ),
-        *configured_huggingface_models(disabled, priorities),
-    ]
+        )
+    )
+
+    # HuggingFace models
+    models.extend(configured_huggingface_models(disabled, priorities))
+
     for model in models:
         logger.info(
             "llm_model_config provider=%s model=%s credential_present=%s enabled=%s",
