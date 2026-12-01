@@ -40,6 +40,7 @@ Capabilities:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -51,6 +52,8 @@ from app.models.integration import Integration
 # Format: capability_id -> (provider, method, read_only, description)
 CAPABILITY_DEFINITIONS = {
     # Gmail capabilities
+    "email.read_emails": ("gmail", "list_messages", True, "Search and list messages from the user's Gmail account"),
+    "email.get_message": ("gmail", "get_message", True, "Read a specific Gmail message body"),
     "email.create_draft": ("gmail", "create_draft", False, "Create a draft email in the user's Gmail account"),
     "email.update_draft": ("gmail", "update_draft", False, "Update an existing draft email"),
     "email.reply_draft": ("gmail", "update_draft", False, "Create a reply draft for an existing email"),
@@ -58,9 +61,10 @@ CAPABILITY_DEFINITIONS = {
     # Calendar capabilities
     "calendar.create_event": ("google-calendar", "create_event", False, "Create a new event on the user's calendar"),
     "calendar.update_event": ("google-calendar", "update_event", False, "Update an existing calendar event"),
-    "calendar.find_event": ("google-calendar", "get_metadata", True, "Find calendar events by query"),
+    "calendar.find_event": ("google-calendar", "find_events", True, "Find calendar events by query or date range"),
     # Google Drive capabilities
-    "drive.search_files": ("google-drive", "get_metadata", True, "Search files in Google Drive"),
+    "drive.search_files": ("google-drive", "search_files", True, "Search files in Google Drive"),
+    "drive.get_file_content": ("google-drive", "get_file_content", True, "Retrieve readable content from a supported Google Drive file"),
     # Google Tasks capabilities
     "tasks.read_tasks": ("google-tasks", "get_metadata", True, "Read task lists and tasks"),
     # Google Classroom capabilities
@@ -69,6 +73,7 @@ CAPABILITY_DEFINITIONS = {
     "notion.search_pages": ("notion", "search_pages", True, "Search Notion pages by query"),
     "notion.list_pages": ("notion", "list_pages", True, "List Notion pages"),
     "notion.list_databases": ("notion", "list_databases", True, "List Notion databases"),
+    "notion.list_tasks": ("notion", "list_tasks", True, "List tasks from Notion task databases"),
     "notion.create_task": ("notion", "create_task", False, "Create a new task in Notion"),
     "notion.list_members": ("notion", "list_members", True, "List Notion workspace members"),
     # GitHub capabilities
@@ -221,14 +226,24 @@ class IntegrationToolService:
 
         # Specialize parameters by capability
         if "email" in capability:
+            params["properties"]["query"] = {"type": "string", "description": "Gmail search query, sender, or subject"}
+            params["properties"]["message_id"] = {"type": "string", "description": "Gmail message ID for reading a specific message body"}
             params["properties"]["to"] = {"type": "string", "description": "Recipient email address"}
             params["properties"]["subject"] = {"type": "string", "description": "Email subject"}
             params["properties"]["body"] = {"type": "string", "description": "Email body content"}
 
         elif "calendar" in capability:
             params["properties"]["summary"] = {"type": "string", "description": "Event summary/title"}
+            params["properties"]["query"] = {"type": "string", "description": "Event search query"}
+            params["properties"]["time_min"] = {"type": "string", "description": "Start of search window (ISO format)"}
+            params["properties"]["time_max"] = {"type": "string", "description": "End of search window (ISO format)"}
             params["properties"]["start"] = {"type": "string", "description": "Start time (ISO format)"}
             params["properties"]["end"] = {"type": "string", "description": "End time (ISO format)"}
+
+        elif "drive" in capability:
+            params["properties"]["query"] = {"type": "string", "description": "Drive search query or filename"}
+            params["properties"]["file_id"] = {"type": "string", "description": "Google Drive file ID"}
+            params["properties"]["file_name"] = {"type": "string", "description": "Google Drive filename"}
 
         elif "github" in capability:
             params["properties"]["repository_query"] = {
@@ -258,10 +273,10 @@ class IntegrationToolService:
             True if confirmation required
         """
         # Use the same list as CapabilityExecutor
-        protected = {"email.send", "calendar.update_event"}
+        protected = {"email.send", "calendar.create_event", "calendar.update_event", "notion.create_task", "github.create_repository"}
         return capability in protected
 
-    def execute_tool_call(self, tool_name: str, arguments: dict[str, Any], user_id: str) -> ToolCallResult:
+    def execute_tool_call(self, tool_name: str, arguments: dict[str, Any] | str | None, user_id: str) -> ToolCallResult:
         """Execute a tool call.
 
         Args:
@@ -272,6 +287,19 @@ class IntegrationToolService:
         Returns:
             ToolCallResult with success/failure and content
         """
+        if isinstance(arguments, str):
+            try:
+                import json
+                parsed_args = json.loads(arguments)
+                if isinstance(parsed_args, dict):
+                    arguments = parsed_args
+                else:
+                    arguments = {"request": str(parsed_args)}
+            except Exception:
+                arguments = {"request": arguments}
+        elif not isinstance(arguments, dict):
+            arguments = {}
+
         # Find the capability from tool name
         capability = self._tool_name_to_capability(tool_name)
         if capability is None:
@@ -338,7 +366,7 @@ class IntegrationToolService:
             if result.status == "completed":
                 return ToolCallResult(
                     success=True,
-                    content=result.summary or str(result.data)
+                    content=self._tool_result_content(result)
                 )
 
             return ToolCallResult(
@@ -351,6 +379,30 @@ class IntegrationToolService:
                 success=False,
                 error=str(exc)
             )
+
+    def _tool_result_content(self, result: Any) -> str:
+        payload = {
+            "status": result.status,
+            "provider": result.provider,
+            "capability": result.capability,
+            "summary": result.summary,
+            "data": self._bounded_data(result.data),
+        }
+        return json.dumps(payload, ensure_ascii=False, default=str)
+
+    def _bounded_data(self, value: Any, *, depth: int = 0) -> Any:
+        if depth > 5:
+            return "[truncated]"
+        if isinstance(value, dict):
+            bounded = {}
+            for key, item in list(value.items())[:40]:
+                bounded[key] = self._bounded_data(item, depth=depth + 1)
+            return bounded
+        if isinstance(value, list):
+            return [self._bounded_data(item, depth=depth + 1) for item in value[:30]]
+        if isinstance(value, str):
+            return value[:8000]
+        return value
 
     def _tool_name_to_capability(self, tool_name: str) -> str | None:
         """Convert tool name back to capability ID.
@@ -368,7 +420,7 @@ class IntegrationToolService:
                 return cap_id
         return None
 
-    def _parse_tool_arguments(self, capability: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def _parse_tool_arguments(self, capability: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
         """Parse tool arguments into provider-specific format.
 
         Args:
@@ -378,14 +430,19 @@ class IntegrationToolService:
         Returns:
             Parsed arguments for provider
         """
+        if not isinstance(arguments, dict):
+            arguments = {}
+
         # Extract the request text
-        request = arguments.get("request", "")
+        request = str(arguments.get("request") or "")
 
         # Build provider arguments based on capability
         intent_args: dict[str, Any] = {}
 
         if "email" in capability:
             intent_args = {
+                "query": arguments.get("query") or request or None,
+                "message_id": arguments.get("message_id") or arguments.get("id"),
                 "to": arguments.get("to", ""),
                 "subject": arguments.get("subject", ""),
                 "body": arguments.get("body", ""),
@@ -395,21 +452,34 @@ class IntegrationToolService:
 
         elif "calendar" in capability:
             intent_args = {
-                "summary": arguments.get("summary", request[:160]),
+                "summary": arguments.get("summary") or request[:160],
+                "query": arguments.get("query") or request or None,
+                "time_min": arguments.get("time_min") or arguments.get("start"),
+                "time_max": arguments.get("time_max") or arguments.get("end"),
                 "start": arguments.get("start"),
                 "end": arguments.get("end"),
             }
 
+        elif "drive" in capability:
+            intent_args = {
+                "query": arguments.get("query") or arguments.get("file_name") or request or None,
+                "file_id": arguments.get("file_id") or arguments.get("id"),
+                "file_name": arguments.get("file_name"),
+            }
+
         elif "github" in capability:
             intent_args = {
-                "repository_query": arguments.get("repository_query"),
+                "repository_query": arguments.get("repository_query") or request or None,
                 "include_readme": arguments.get("include_readme"),
             }
 
         elif "notion" in capability:
             intent_args = {
-                "query": arguments.get("query"),
-                "task_title": arguments.get("task_title"),
+                "query": arguments.get("query") or request or None,
+                "task_title": arguments.get("task_title") or request or None,
             }
+
+        else:
+            intent_args = dict(arguments)
 
         return intent_args

@@ -27,7 +27,11 @@ class NvidiaProvider(LLMProvider):
     async def generate(
         self, *, instructions: str, input_text: str, model: str | None = None,
         temperature: float | None = None, max_output_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
+        trace: dict[str, Any] | None = None,
     ) -> str:
+        self._reject_unsupported_tools(tools)
         data = await self._post(
             model=model or settings.nvidia_model, instructions=instructions, input_text=input_text,
             temperature=temperature if temperature is not None else 0.3,
@@ -53,7 +57,10 @@ class NvidiaProvider(LLMProvider):
     async def stream(
         self, *, instructions: str, input_text: str, model: str | None = None,
         max_output_tokens: int | None = None, trace: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[str]:
+        self._reject_unsupported_tools(tools)
         model_name = model or settings.nvidia_model
         if trace is not None:
             trace.update(stream_opened=False, stream_completed=False, stream_cancelled=False, stream_error_type=None)
@@ -151,6 +158,16 @@ class NvidiaProvider(LLMProvider):
                 "NVIDIA returned an invalid response.", retryable=True,
                 provider="nvidia", category="invalid_response",
             ) from exc
+
+    @staticmethod
+    def _reject_unsupported_tools(tools: list[dict[str, Any]] | None) -> None:
+        if tools:
+            raise AIServiceUnavailableError(
+                "NVIDIA adapter does not support explicit tools.",
+                retryable=False,
+                provider="nvidia",
+                category="unsupported_tools",
+            )
 
     @staticmethod
     def _payload(model: str, instructions: str, input_text: str, max_tokens: int, stream: bool, temperature: float = 0.3) -> dict[str, Any]:

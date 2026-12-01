@@ -30,7 +30,10 @@ class GroqProvider(LLMProvider):
         temperature: float | None = None,
         max_output_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
+        trace: dict[str, Any] | None = None,
     ) -> str:
+        self.last_tool_calls = []
         data = await self._post(
             model=model or settings.groq_model,
             instructions=instructions,
@@ -38,7 +41,21 @@ class GroqProvider(LLMProvider):
             temperature=temperature if temperature is not None else 0.3,
             max_tokens=max_output_tokens or settings.openai_max_tokens,
             tools=tools,
+            messages=messages,
         )
+        choices = data.get("choices") or []
+        msg = (choices[0].get("message") or {}) if choices else {}
+        raw_tool_calls = msg.get("tool_calls")
+        if raw_tool_calls:
+            self.last_tool_calls = self._parse_message_tool_calls(raw_tool_calls)
+        if trace is not None:
+            trace["tool_calls"] = list(self.last_tool_calls)
+            trace["response_had_content"] = bool(msg.get("content"))
+            trace["response_had_tool_calls"] = bool(self.last_tool_calls)
+            trace["response_had_reasoning"] = bool(msg.get("reasoning") or msg.get("reasoning_content"))
+            finish_reason = choices[0].get("finish_reason") if choices else None
+            if finish_reason:
+                trace["finish_reason"] = str(finish_reason)
         return self._extract_text(data)
 
     async def generate_json(
@@ -74,12 +91,14 @@ class GroqProvider(LLMProvider):
         max_output_tokens: int | None = None,
         trace: dict[str, Any] | None = None,
         tools: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[str]:
         if not settings.groq_api_key:
             raise AIServiceUnavailableError("GROQ_API_KEY is not configured.", retryable=False, provider="groq", category="configuration")
+        self.last_tool_calls = []
         payload: dict[str, Any] = {
             "model": model or settings.groq_model,
-            "messages": [
+            "messages": messages if messages is not None else [
                 {"role": "system", "content": instructions},
                 {"role": "user", "content": input_text},
             ],
@@ -88,11 +107,13 @@ class GroqProvider(LLMProvider):
             "stream": True,
         }
         if tools:
-            payload["tools"] = tools
+            payload["tools"] = self._wire_tools(tools)
+        if self._uses_gpt_oss_tool_context(payload["model"], tools, messages):
+            payload["reasoning_effort"] = "low"
         try:
             timeout = httpx.Timeout(
                 connect=settings.llm_connect_timeout_seconds,
-            read=min(settings.llm_first_token_timeout_seconds, 4.0),
+                read=min(settings.llm_first_token_timeout_seconds, 4.0),
                 write=settings.llm_total_timeout_seconds,
                 pool=settings.llm_total_timeout_seconds,
             )
@@ -127,6 +148,9 @@ class GroqProvider(LLMProvider):
                                 model or settings.groq_model,
                                 trace["provider_connect_ms"],
                             )
+                    accumulated_tool_calls: dict[int, dict[str, Any]] = {}
+                    response_had_content = False
+                    response_had_reasoning = False
                     async for line in response.aiter_lines():
                         if not line or not line.startswith("data: "):
                             continue
@@ -141,10 +165,39 @@ class GroqProvider(LLMProvider):
                             reason = ((chunk.get("choices") or [{}])[0]).get("finish_reason")
                             if reason:
                                 trace["finish_reason"] = str(reason)
-                        delta = ((chunk.get("choices") or [{}])[0].get("delta") or {}).get("content")
-                        if isinstance(delta, str) and delta:
-                            yield delta
+                        delta = ((chunk.get("choices") or [{}])[0].get("delta") or {})
+                        content = delta.get("content")
+                        if isinstance(content, str) and content:
+                            response_had_content = True
+                            yield content
+                        if delta.get("reasoning") or delta.get("reasoning_content"):
+                            response_had_reasoning = True
+                        tool_call_deltas = delta.get("tool_calls")
+                        if isinstance(tool_call_deltas, list):
+                            for tc in tool_call_deltas:
+                                idx = tc.get("index", 0)
+                                if idx not in accumulated_tool_calls:
+                                    accumulated_tool_calls[idx] = {
+                                        "id": tc.get("id") or "",
+                                        "type": tc.get("type") or "function",
+                                        "name": (tc.get("function") or {}).get("name") or "",
+                                        "arguments": (tc.get("function") or {}).get("arguments") or "",
+                                    }
+                                else:
+                                    if tc.get("id"):
+                                        accumulated_tool_calls[idx]["id"] = tc.get("id")
+                                    fn = tc.get("function") or {}
+                                    if fn.get("name"):
+                                        accumulated_tool_calls[idx]["name"] += fn.get("name")
+                                    if fn.get("arguments"):
+                                        accumulated_tool_calls[idx]["arguments"] += fn.get("arguments")
+                    if accumulated_tool_calls:
+                        self.last_tool_calls = self._finalize_tool_calls(accumulated_tool_calls)
                     if trace is not None:
+                        trace["tool_calls"] = list(self.last_tool_calls)
+                        trace["response_had_content"] = response_had_content
+                        trace["response_had_tool_calls"] = bool(self.last_tool_calls)
+                        trace["response_had_reasoning"] = response_had_reasoning
                         trace["stream_completed"] = True
         except (asyncio.CancelledError, GeneratorExit):
             if trace is not None:
@@ -182,12 +235,13 @@ class GroqProvider(LLMProvider):
         max_tokens: int,
         response_format: dict[str, Any] | None = None,
         tools: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if not settings.groq_api_key:
             raise AIServiceUnavailableError("GROQ_API_KEY is not configured.", retryable=False, provider="groq", category="configuration")
         payload: dict[str, Any] = {
             "model": model,
-            "messages": [
+            "messages": messages if messages is not None else [
                 {"role": "system", "content": instructions},
                 {"role": "user", "content": input_text},
             ],
@@ -197,7 +251,9 @@ class GroqProvider(LLMProvider):
         if response_format:
             payload["response_format"] = response_format
         if tools:
-            payload["tools"] = tools
+            payload["tools"] = self._wire_tools(tools)
+        if self._uses_gpt_oss_tool_context(payload["model"], tools, messages):
+            payload["reasoning_effort"] = "low"
         try:
             timeout = httpx.Timeout(
                 connect=settings.llm_connect_timeout_seconds,
@@ -219,6 +275,77 @@ class GroqProvider(LLMProvider):
         except httpx.RequestError as exc:
             logger.error("Groq generation network error: %s", repr(exc))
             raise ai_error_from_http_error(exc, provider="groq") from exc
+
+    @staticmethod
+    def _finalize_tool_calls(accumulated: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+        tool_calls: list[dict[str, Any]] = []
+        for idx in sorted(accumulated.keys()):
+            raw = accumulated[idx]
+            raw_args = raw.get("arguments", "")
+            try:
+                args = json.loads(raw_args) if raw_args else {}
+            except Exception:
+                args = {"_raw": raw_args}
+            tool_calls.append({
+                "id": raw.get("id") or f"call_{idx}",
+                "type": raw.get("type") or "function",
+                "name": raw.get("name") or "",
+                "arguments": args,
+                "raw_arguments": raw_args,
+            })
+        return tool_calls
+
+    @staticmethod
+    def _parse_message_tool_calls(raw_tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        tool_calls: list[dict[str, Any]] = []
+        for idx, tc in enumerate(raw_tool_calls):
+            fn = tc.get("function") or {}
+            raw_args = fn.get("arguments") or ""
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+            except Exception:
+                args = {"_raw": raw_args}
+            tool_calls.append({
+                "id": tc.get("id") or f"call_{idx}",
+                "type": tc.get("type") or "function",
+                "name": fn.get("name") or "",
+                "arguments": args,
+                "raw_arguments": raw_args if isinstance(raw_args, str) else json.dumps(raw_args),
+            })
+        return tool_calls
+
+    @staticmethod
+    def _uses_gpt_oss_tool_context(
+        model: Any,
+        tools: list[Any] | None,
+        messages: list[dict[str, Any]] | None,
+    ) -> bool:
+        has_tool_result = any(message.get("role") == "tool" for message in (messages or []))
+        return (bool(tools) or has_tool_result) and str(model).lower().startswith("openai/gpt-oss-")
+
+    @staticmethod
+    def _wire_tools(tools: list[Any]) -> list[dict[str, Any]]:
+        wired: list[dict[str, Any]] = []
+        for tool in tools:
+            if isinstance(tool, dict) and tool.get("type") == "function" and isinstance(tool.get("function"), dict):
+                wired.append(tool)
+                continue
+            name = getattr(tool, "name", None)
+            description = getattr(tool, "description", None)
+            parameters = getattr(tool, "parameters", None)
+            if isinstance(name, str) and isinstance(description, str) and isinstance(parameters, dict):
+                wired.append({
+                    "type": "function",
+                    "function": {"name": name, "description": description, "parameters": parameters},
+                })
+                continue
+            raise AIServiceUnavailableError(
+                "Groq received a tool definition it cannot serialize.",
+                retryable=False,
+                provider="groq",
+                category="invalid_request",
+            )
+        return wired
 
     def _extract_text(self, data: dict[str, Any]) -> str:
         choices = data.get("choices") or []

@@ -31,10 +31,10 @@ class Settings(BaseSettings):
     cors_origins_raw: str = Field(default="http://localhost:3000,http://localhost:3001", alias="CORS_ORIGINS")
     dev_auth_bypass: bool = Field(default=False, alias="DEV_AUTH_BYPASS")
     gemini_api_key: str | None = Field(default=None, alias="GEMINI_API_KEY")
-    llm_provider: str = Field(default="openai", alias="LLM_PROVIDER")
+    llm_provider: str = Field(default="bedrock", alias="LLM_PROVIDER")
     # Provider order is a health-aware preference hint. Capability constraints
     # still keep coding and specialist workloads on their eligible pools.
-    llm_provider_order_raw: str = Field(default="gemini,huggingface,nvidia,openai,groq", alias="LLM_PROVIDER_ORDER")
+    llm_provider_order_raw: str = Field(default="bedrock,gemini,huggingface,nvidia,openai,groq", alias="LLM_PROVIDER_ORDER")
     openai_api_key: str | None = Field(default=None, alias="OPENAI_API_KEY")
     nvidia_api_key: str | None = Field(default=None, alias="NVIDIA_API_KEY")
     nvidia_base_url: str = Field(default="https://integrate.api.nvidia.com/v1", alias="NVIDIA_BASE_URL")
@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     nvidia_enable_thinking: bool = Field(default=False, alias="NVIDIA_ENABLE_THINKING")
     nvidia_timeout_seconds: float = Field(default=120.0, alias="NVIDIA_TIMEOUT_SECONDS")
     groq_api_key: str | None = Field(default=None, alias="GROQ_API_KEY")
+    llm_disabled_providers_raw: str = Field(default="", alias="LLM_DISABLED_PROVIDERS")
     huggingface_api_key: str | None = Field(
         default=None,
         validation_alias=AliasChoices("HUGGINGFACE_API_KEY", "HF_TOKEN"),
@@ -92,6 +93,17 @@ class Settings(BaseSettings):
     gemini_model: str = Field(default="gemini-2.5-flash", alias="GEMINI_MODEL")
     gemini_temperature: float = Field(default=0.4, alias="GEMINI_TEMPERATURE")
     gemini_max_tokens: int = Field(default=1200, alias="GEMINI_MAX_TOKENS")
+    # Amazon Bedrock Configuration (Primary LLM Provider)
+    bedrock_region: str = Field(default="us-east-1", alias="BEDROCK_REGION")
+    bedrock_model: str = Field(default="", alias="BEDROCK_MODEL")
+    bedrock_temperature: float = Field(default=0.3, alias="BEDROCK_TEMPERATURE")
+    bedrock_max_tokens: int = Field(default=1600, alias="BEDROCK_MAX_TOKENS")
+    bedrock_access_key_id: str | None = Field(default=None, alias="BEDROCK_ACCESS_KEY_ID")
+    bedrock_secret_access_key: str | None = Field(default=None, alias="BEDROCK_SECRET_ACCESS_KEY")
+    bedrock_session_token: str | None = Field(default=None, alias="BEDROCK_SESSION_TOKEN")
+    bedrock_use_presigned_url: bool = Field(default=False, alias="BEDROCK_USE_PRESIGNED_URL")
+    bedrock_presigned_url: str | None = Field(default=None, alias="BEDROCK_PRESIGNED_URL")
+    bedrock_endpoint_url: str | None = Field(default=None, alias="BEDROCK_ENDPOINT_URL")
     stt_provider: str = Field(default="deepgram", alias="STT_PROVIDER")
     deepgram_api_key: str | None = Field(default=None, alias="DEEPGRAM_API_KEY")
     tts_provider: str = Field(default="elevenlabs", alias="TTS_PROVIDER")
@@ -100,7 +112,13 @@ class Settings(BaseSettings):
     voice_default_language: str = Field(default="en", alias="VOICE_DEFAULT_LANGUAGE")
     supabase_storage_bucket: str = Field(default="ceaser-files", alias="SUPABASE_STORAGE_BUCKET")
     local_upload_dir: str = Field(default="storage/uploads", alias="LOCAL_UPLOAD_DIR")
-    automation_worker_enabled: bool = Field(default=True, alias="AUTOMATION_WORKER_ENABLED")
+
+    # Automation worker control
+    # ENABLE_AUTOMATION_WORKER takes precedence over AUTOMATION_WORKER_ENABLED
+    # Default is disabled for safety across all environments
+    # Set to "true" to enable worker
+    enable_automation_worker: bool | None = Field(default=None, alias="ENABLE_AUTOMATION_WORKER")
+    automation_worker_enabled: bool = Field(default=False, alias="AUTOMATION_WORKER_ENABLED")
     automation_worker_interval_seconds: int = Field(default=60, alias="AUTOMATION_WORKER_INTERVAL_SECONDS")
     automation_worker_batch_size: int = Field(default=10, alias="AUTOMATION_WORKER_BATCH_SIZE")
     automation_worker_max_retries: int = Field(default=3, alias="AUTOMATION_WORKER_MAX_RETRIES")
@@ -221,6 +239,7 @@ class Settings(BaseSettings):
     admin_emails_raw: str = Field(default="", alias="ADMIN_EMAILS")
     enable_langgraph_research: bool = Field(default=False, alias="ENABLE_LANGGRAPH_RESEARCH")
     agents_enabled: bool = Field(default=False, alias="CEASER_AGENTS_ENABLED")
+    early_access_enabled: bool = Field(default=True, alias="CEASER_EARLY_ACCESS_ENABLED")
 
     @property
     def cors_origins(self) -> list[str]:

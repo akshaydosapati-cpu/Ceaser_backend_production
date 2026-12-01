@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from time import monotonic, perf_counter
 from typing import Any
@@ -8,6 +9,9 @@ from app.core.config.settings import settings
 from app.intelligence.ai.errors import AIServiceUnavailableError, allows_provider_fallback
 from app.intelligence.ai.model_router.models import FailureCategory, HealthState, ModelEvent, ModelRequest, ModelResponse, RoutingPolicy, SelectedModel
 from app.intelligence.ai.model_router.registry import ModelRegistry
+
+
+logger = logging.getLogger(__name__)
 
 
 class ModelRouter:
@@ -24,10 +28,19 @@ class ModelRouter:
         return list(self._last_selected)
 
     def selections(self, request: ModelRequest, *, max_count: int | None = None, exclude: set[str] | None = None) -> list[SelectedModel]:
-        self._event("model.route_requested", request, {"required_capabilities": sorted(request.required_capabilities), "policy": request.policy.value, "workload": request.workload.value})
         excluded = exclude or set()
-        eligible = [model for model in self.registry.enabled() if model.model_id not in excluded and self._eligible(model, request)]
+        enabled_models = self.registry.enabled()
+
+        eligible = [model for model in enabled_models if model.model_id not in excluded and self._eligible(model, request)]
+
         ranked = sorted((SelectedModel(request_id=request.request_id, model=model, score=self._score(model, request), reason=self._reason(model, request)) for model in eligible), key=lambda item: (-item.score, -item.model.priority, item.model.model_id))
+
+        # FORCE Bedrock to primary if it's configured as LLM_PROVIDER and available
+        if settings.llm_provider.strip().lower() == "bedrock" and request.workload.value == "normal_chat":
+            bedrock_models = [m for m in ranked if m.model.provider_id == "bedrock"]
+            if bedrock_models:
+                ranked = bedrock_models + [m for m in ranked if m.model.provider_id != "bedrock"]
+
         selected = ranked[:max_count] if max_count is not None else ranked
         self._last_selected = [item.model.provider_id for item in selected]
         if selected:
@@ -57,13 +70,23 @@ class ModelRouter:
                 await close()
 
     async def generate(self, request: ModelRequest, *, instructions: str, input_text: str, max_output_tokens: int | None = None) -> ModelResponse:
-        attempts = self.model_candidates(request, max_count=max(1, settings.llm_max_fallbacks + 1))
+        selections = self.selections(request, max_count=max(1, settings.llm_max_fallbacks + 1))
+
+        # FORCE Bedrock to be primary if configured
+        if settings.llm_provider.strip().lower() == "bedrock":
+            bedrock = [s for s in selections if s.model.provider_id == "bedrock"]
+            others = [s for s in selections if s.model.provider_id != "bedrock"]
+            selections = bedrock + others
+
         last_error: AIServiceUnavailableError | None = None
         history: list[dict[str, Any]] = []
-        for index, (selection, provider) in enumerate(attempts):
+        for index, selection in enumerate(selections):
+            if selection.model.provider_id not in self.provider_factories:
+                continue
             started = perf_counter()
             self._event("model.attempt_started", request, {"model_id": selection.model.model_id, "attempt": index + 1})
             try:
+                provider = self._provider(selection.model.provider_id)
                 content = await provider.generate(instructions=instructions, input_text=input_text, model=selection.model.provider_model_name, max_output_tokens=max_output_tokens)
                 if not isinstance(content, str) or not content.strip():
                     raise AIServiceUnavailableError(
@@ -85,7 +108,7 @@ class ModelRouter:
                 self._event("model.attempt_failed", request, history[-1] | {"attempt": index + 1})
                 if not allows_provider_fallback(normalized) or category == FailureCategory.AUTHENTICATION:
                     break
-                if index + 1 < len(attempts):
+                if index + 1 < len(selections):
                     self._event("model.fallback", request, {"from_model_id": selection.model.model_id, "attempt": index + 2})
         raise last_error or AIServiceUnavailableError("No eligible model is configured.", retryable=False, category="model_unavailable")
 
@@ -121,23 +144,39 @@ class ModelRouter:
     def _eligible(self, model, request: ModelRequest) -> bool:
         preferred_override = self._matches_preference(model, request.preferred_model_ids)
         if not preferred_override:
-            if request.workload not in model.allowed_workloads: return False
-            if not request.required_capabilities.issubset(model.capabilities): return False
-        if request.needs_tools and not model.supports_tools: return False
-        if request.needs_vision and not model.supports_vision: return False
-        if request.needs_streaming and not model.supports_streaming: return False
-        if request.context_size_estimate > model.context_window: return False
+            if request.workload not in model.allowed_workloads:
+                logger.debug(f"  _eligible FAIL: workload {request.workload.value} not in {model.allowed_workloads}")
+                return False
+            if not request.required_capabilities.issubset(model.capabilities):
+                logger.debug(f"  _eligible FAIL: required {request.required_capabilities} not subset of {model.capabilities}")
+                return False
+        if request.needs_tools and not model.supports_tools:
+            logger.debug(f"  _eligible FAIL: needs_tools but model doesn't support tools")
+            return False
+        if request.needs_vision and not model.supports_vision:
+            logger.debug(f"  _eligible FAIL: needs_vision but model doesn't support vision")
+            return False
+        if request.needs_streaming and not model.supports_streaming:
+            logger.debug(f"  _eligible FAIL: needs_streaming but model doesn't support streaming")
+            return False
+        if request.context_size_estimate > model.context_window:
+            logger.debug(f"  _eligible FAIL: context_size {request.context_size_estimate} > window {model.context_window}")
+            return False
         state = self._health.get(model.model_id) or self._health.get(model.provider_id)
-        if state and state["state"] == HealthState.UNAVAILABLE: return False
-        if state and state["state"] == HealthState.COOLDOWN and monotonic() < (state["cooldown_until"] or 0): return False
+        if state and state["state"] == HealthState.UNAVAILABLE:
+            logger.debug(f"  _eligible FAIL: state=UNAVAILABLE")
+            return False
+        if state and state["state"] == HealthState.COOLDOWN and monotonic() < (state["cooldown_until"] or 0):
+            logger.debug(f"  _eligible FAIL: state=COOLDOWN")
+            return False
         if state and state["state"] == HealthState.COOLDOWN: state.update(state=HealthState.DEGRADED, cooldown_until=None)
         return True
 
     def _score(self, model, request: ModelRequest) -> float:
         preferred = len(request.preferred_capabilities.intersection(model.capabilities)) * 12
         primary = 0
-        if request.policy != RoutingPolicy.FAST and request.workload.value == "normal_chat" and model.provider_id == settings.llm_provider.strip().lower():
-            primary = 50
+        if request.workload.value == "normal_chat" and model.provider_id == settings.llm_provider.strip().lower():
+            primary = 500  # Massive boost to ensure configured primary provider always wins
         fast_bonus = 0
         if request.policy == RoutingPolicy.FAST and "fast" in model.capabilities:
             fast_bonus = 20
@@ -213,6 +252,7 @@ class ModelRouter:
 
     @staticmethod
     def _default_provider_factories() -> dict[str, Callable[[], Any]]:
+        from app.intelligence.ai.llm.bedrock_provider import BedrockProvider
         from app.intelligence.ai.llm.gemini_provider import GeminiFallbackProvider
         from app.intelligence.ai.llm.groq_provider import GroqProvider
         from app.intelligence.ai.llm.huggingface_provider import HuggingFaceProvider
@@ -220,7 +260,7 @@ class ModelRouter:
         from app.intelligence.ai.llm.openai_provider import OpenAIProvider
 
         return {
-            "openai": OpenAIProvider, "groq": GroqProvider,
+            "bedrock": BedrockProvider, "openai": OpenAIProvider, "groq": GroqProvider,
             "gemini": GeminiFallbackProvider, "huggingface": HuggingFaceProvider,
             "nvidia": NvidiaProvider,
         }

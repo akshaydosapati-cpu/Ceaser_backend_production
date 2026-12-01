@@ -63,7 +63,18 @@ def test_foreign_conversation_rejected_before_history(database, monkeypatch):
         orchestrator = CeaserOrchestrator(db)
         monkeypatch.setattr(orchestrator, "_conversation_context", lambda *_: pytest.fail("history accessed"))
         with pytest.raises(ValueError, match="Conversation not found"):
-            orchestrator.prepare_stream_request(owner, "hello", conversation_id)
+            asyncio.run(orchestrator.prepare_stream_request(owner, "hello", conversation_id))
+
+
+def test_foreign_conversation_rejected_before_history_non_streaming(database, monkeypatch):
+    factory, (owner, other) = database
+    with factory() as db:
+        conversation = ConversationService(db).create(other)
+        conversation_id = conversation.id
+        orchestrator = CeaserOrchestrator(db)
+        monkeypatch.setattr(orchestrator, "_conversation_context", lambda *_: pytest.fail("history accessed"))
+        with pytest.raises(ValueError, match="Conversation not found"):
+            orchestrator.handle_message(owner, "hello", conversation_id)
 
 
 @pytest.mark.parametrize("status", ["settled", "released", "expired"])
@@ -242,7 +253,8 @@ def test_disconnect_during_committed_worker_preserves_accounting(database, monke
         assert db.query(CreditWallet).one().reserved_balance == 0
 
 
-def test_duplicate_stream_does_not_release_original_reservation(database):
+def test_duplicate_stream_does_not_release_original_reservation(database, monkeypatch):
+    monkeypatch.setattr(settings, "early_access_enabled", False)
     factory, (owner, _) = database
     with factory() as db:
         CreditService(db).reserve(owner, "chat:duplicate", "ai_conversation")
@@ -259,3 +271,26 @@ def test_duplicate_stream_does_not_release_original_reservation(database):
         assert db.query(Conversation).count() == 0
         assert db.query(CreditReservation).one().status == "reserved"
         assert db.query(CreditWallet).one().reserved_balance > 0
+
+
+def test_duplicate_stream_preserves_concurrent_reservation_early_access(database, monkeypatch):
+    monkeypatch.setattr(settings, "early_access_enabled", True)
+    factory, (owner, _) = database
+    with factory() as db:
+        wallet = CreditService(db).wallet(owner)
+        wallet.reserved_balance = 25
+        db.commit()
+        CreditService(db).reserve(owner, "chat:duplicate-ea", "ai_conversation")
+    async def run():
+        db = factory()
+        try:
+            with pytest.raises(HTTPException) as error:
+                await routes.ceaser_chat_stream(request(), CeaserChatRequest(message="hello", request_id="duplicate-ea"), SimpleNamespace(id=owner), db)
+            assert error.value.status_code == 409
+        finally:
+            db.close()
+    asyncio.run(run())
+    with factory() as db:
+        assert db.query(Conversation).count() == 0
+        assert db.query(CreditReservation).filter_by(request_id="chat:duplicate-ea").one().status == "reserved"
+        assert db.query(CreditWallet).filter_by(user_id=owner).one().reserved_balance == 25

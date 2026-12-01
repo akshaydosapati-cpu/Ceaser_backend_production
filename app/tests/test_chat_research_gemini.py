@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 from collections.abc import Generator
@@ -9,6 +10,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+
+from app.core.config.settings import settings
 
 from app.core.database.base import Base
 from app.core.database.session import get_db
@@ -290,11 +293,11 @@ def test_live_event_flows_from_classification_into_llm_prompt(monkeypatch) -> No
         )
 
     monkeypatch.setattr(orchestrator, "_maybe_research", fake_research)
-    prepared = orchestrator.prepare_stream_request(
+    prepared = asyncio.run(orchestrator.prepare_stream_request(
         user_id=user.id,
         message="Do you know anything about NVIDIA acquisition of Hugging Face?",
         request_id="live-event-flow",
-    )
+    ))
     instructions, prompt = orchestrator.response_pipeline._build_prompt(
         message=prepared["message"],
         context=prepared["context"],
@@ -460,7 +463,8 @@ def test_research_endpoint(monkeypatch) -> None:
     assert response.json()["sources"][0]["url"] == "https://example.com"
 
 
-def test_gemini_missing_key_falls_back_to_merged_contributions() -> None:
+def test_gemini_missing_key_falls_back_to_merged_contributions(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "gemini_api_key", "")
     response = GeminiProvider().generate_response(
         "Build startup",
         {"merged_contributions": {"response": "Merged contribution response"}},

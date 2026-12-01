@@ -31,7 +31,11 @@ class OpenAIProvider(LLMProvider):
         model: str | None = None,
         temperature: float | None = None,
         max_output_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
+        trace: dict[str, Any] | None = None,
     ) -> str:
+        self._reject_unsupported_tools(tools)
         # Public-web evidence is collected by ResearchEngine (Serper) before
         # this provider is called. OpenAI's web tool would bypass that flow,
         # hide the source selection from CEASER, and spend a second search.
@@ -75,7 +79,10 @@ class OpenAIProvider(LLMProvider):
         model: str | None = None,
         max_output_tokens: int | None = None,
         trace: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[str]:
+        self._reject_unsupported_tools(tools)
         if not settings.openai_api_key:
             logger.error("OpenAI stream blocked: OPENAI_API_KEY is not configured.")
             raise AIServiceUnavailableError("OPENAI_API_KEY is not configured.")
@@ -144,6 +151,16 @@ class OpenAIProvider(LLMProvider):
         except httpx.RequestError as exc:
             logger.error("OpenAI stream network error: %s", repr(exc))
             raise ai_error_from_http_error(exc, provider="openai") from exc
+
+    @staticmethod
+    def _reject_unsupported_tools(tools: list[dict[str, Any]] | None) -> None:
+        if tools:
+            raise AIServiceUnavailableError(
+                "OpenAI adapter does not support explicit tools.",
+                retryable=False,
+                provider="openai",
+                category="unsupported_tools",
+            )
 
     async def _post(
         self,

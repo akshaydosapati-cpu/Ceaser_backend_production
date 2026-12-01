@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -10,6 +11,21 @@ from app.core.database.session import SessionLocal
 from app.services.automations.automation_scheduler import AutomationScheduler
 
 logger = logging.getLogger(__name__)
+
+
+def _get_automation_worker_enabled() -> bool:
+    """Determine if automation worker should be enabled.
+
+    Checks ENABLE_AUTOMATION_WORKER first (takes precedence),
+    falls back to AUTOMATION_WORKER_ENABLED if ENABLE_AUTOMATION_WORKER is not set.
+    """
+    env_value = os.environ.get("ENABLE_AUTOMATION_WORKER")
+    if env_value is not None:
+        # Parse boolean from string - only "true" (case-insensitive) enables the worker
+        return env_value.lower() == "true"
+
+    # Fall back to AUTOMATION_WORKER_ENABLED if ENABLE_AUTOMATION_WORKER not set
+    return settings.automation_worker_enabled
 
 
 @dataclass
@@ -41,15 +57,18 @@ class AutomationWorkerState:
 
 class AutomationWorker:
     def __init__(self) -> None:
+        # Read settings dynamically at runtime for testing flexibility
         self.state = AutomationWorkerState(
-            enabled=settings.automation_worker_enabled,
+            enabled=_get_automation_worker_enabled(),
             interval_seconds=max(settings.automation_worker_interval_seconds, 5),
             batch_size=max(settings.automation_worker_batch_size, 1),
         )
 
     def start(self) -> None:
-        if not self.state.enabled or self.state.task:
+        # Check current settings value each time start is called
+        if not _get_automation_worker_enabled() or self.state.task:
             return
+        self.state.enabled = _get_automation_worker_enabled()
         self.state.running = True
         self.state.started_at = datetime.now(timezone.utc)
         self.state.task = asyncio.create_task(self._loop(), name="ceaser-automation-worker")

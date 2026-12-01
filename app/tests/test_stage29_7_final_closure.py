@@ -4,6 +4,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app.core.config.settings import settings
 from app.core.database.base import Base
 from app.models.integration import Integration
 from app.models.growth import CreditLedger, CreditProduct, CreditPurchase
@@ -165,7 +166,8 @@ def test_existing_account_cannot_claim_new_signup_referral():
         assert "new accounts" in str(exc)
 
 
-def test_credit_request_retry_is_idempotent_and_cannot_overspend():
+def test_credit_request_retry_is_idempotent_and_cannot_overspend(monkeypatch):
+    monkeypatch.setattr(settings, "early_access_enabled", False)
     db = database(); owner = user(db, "metering@example.com"); service = CreditService(db)
     first = service.reserve(owner.id, "same-request", "agent_workflow", 80)
     second = service.reserve(owner.id, "same-request", "agent_workflow", 80)
@@ -178,6 +180,20 @@ def test_credit_request_retry_is_idempotent_and_cannot_overspend():
     except InsufficientCreditsError:
         pass
     assert service.wallet(owner.id).reserved_balance == 80
+
+
+def test_credit_request_retry_early_access_preserves_balances(monkeypatch):
+    monkeypatch.setattr(settings, "early_access_enabled", True)
+    db = database(); owner = user(db, "metering-ea@example.com"); service = CreditService(db)
+    first = service.reserve(owner.id, "same-request-ea", "agent_workflow", 80)
+    second = service.reserve(owner.id, "same-request-ea", "agent_workflow", 80)
+    assert first.id == second.id
+    wallet = service.wallet(owner.id)
+    # Early access does not hold user balance
+    assert wallet.reserved_balance == 0
+    # Overspending reservation succeeds without InsufficientCreditsError
+    service.reserve(owner.id, "other-request-ea", "agent_workflow", 450)
+    assert service.wallet(owner.id).reserved_balance == 0
 
 
 def test_razorpay_purchase_converges_once_and_rejects_cross_user(monkeypatch):

@@ -11,6 +11,13 @@ from app.services.integrations.notion_provider import NotionProvider
 
 
 class ProviderRegistry:
+    """Registry of integration providers with catalog visibility control.
+
+    Only providers with visible=True appear in normal user-facing integration
+    lists and connection flows. Hidden providers remain available for existing
+    dependencies and can be restored by setting visible=True.
+    """
+
     def __init__(self) -> None:
         providers: list[BaseIntegrationProvider] = [
             GoogleCalendarProvider(),
@@ -23,8 +30,19 @@ class ProviderRegistry:
         ]
         self.providers = {provider.id: provider for provider in providers}
 
-    def list(self) -> list[BaseIntegrationProvider]:
-        return list(self.providers.values())
+    def list(self, visible_only: bool = True) -> list[BaseIntegrationProvider]:
+        """List providers, optionally filtering to visible ones only.
+
+        Args:
+            visible_only: If True, return only providers with visible=True
+
+        Returns:
+            List of providers
+        """
+        providers = list(self.providers.values())
+        if visible_only:
+            providers = [p for p in providers if getattr(p, 'visible', True)]
+        return providers
 
     def get(self, provider_id: str) -> BaseIntegrationProvider:
         provider = self.providers.get(provider_id)

@@ -29,7 +29,11 @@ class HuggingFaceProvider(LLMProvider):
         model: str | None = None,
         temperature: float | None = None,
         max_output_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
+        trace: dict[str, Any] | None = None,
     ) -> str:
+        self._reject_unsupported_tools(tools)
         data = await self._post(
             model=model or settings.huggingface_model,
             instructions=instructions,
@@ -64,7 +68,10 @@ class HuggingFaceProvider(LLMProvider):
         model: str | None = None,
         max_output_tokens: int | None = None,
         trace: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[str]:
+        self._reject_unsupported_tools(tools)
         if trace is not None:
             trace["stream_opened"] = False
             trace["stream_completed"] = False
@@ -200,6 +207,16 @@ class HuggingFaceProvider(LLMProvider):
         except httpx.RequestError as exc:
             logger.error("Hugging Face generation network error: host=%s error=%s", hostname, repr(exc))
             raise self._request_error(exc=exc, hostname=hostname) from exc
+
+    @staticmethod
+    def _reject_unsupported_tools(tools: list[dict[str, Any]] | None) -> None:
+        if tools:
+            raise AIServiceUnavailableError(
+                "Hugging Face adapter does not support explicit tools.",
+                retryable=False,
+                provider="huggingface",
+                category="unsupported_tools",
+            )
 
     def _payload(
         self,

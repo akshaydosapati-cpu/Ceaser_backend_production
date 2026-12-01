@@ -72,6 +72,7 @@ def generate_text_sync(
     attempt_timeout_seconds: float | None = None,
     overall_timeout_seconds: float | None = None,
     trace: dict[str, Any] | None = None,
+    messages: list[dict[str, Any]] | None = None,
 ) -> str:
     from app.intelligence.ai.ai_provider_service import ai_provider_service
 
@@ -79,10 +80,19 @@ def generate_text_sync(
         last_error: Exception | None = None
         request_started = perf_counter()
         request = model_request or request_for_chat(context_size_estimate=max(1, len(input_text) // 4))
-        attempts = ai_provider_service.llm.model_candidates(request, max_count=max(1, settings.llm_max_fallbacks + 1))
-        if not attempts:
+        selections = ai_provider_service.llm.router.selections(request, max_count=max(1, settings.llm_max_fallbacks + 1))
+
+        # FORCE Bedrock to be primary if configured
+        if settings.llm_provider.strip().lower() == "bedrock":
+            bedrock = [s for s in selections if s.model.provider_id == "bedrock"]
+            others = [s for s in selections if s.model.provider_id != "bedrock"]
+            selections = bedrock + others
+
+        if not selections:
             raise AIServiceUnavailableError("No LLM provider is configured.", retryable=False, category="configuration")
-        for index, (selection, provider) in enumerate(attempts):
+        for index, selection in enumerate(selections):
+            if selection.model.provider_id not in ai_provider_service.llm.router.provider_factories:
+                continue
             provider_name = selection.model.provider_id
             started = perf_counter()
             timeout_seconds = attempt_timeout_seconds
@@ -109,6 +119,7 @@ def generate_text_sync(
                 index,
             )
             try:
+                provider = ai_provider_service.llm.router._provider(selection.model.provider_id)
                 tools = request.tools if request and hasattr(request, 'tools') else None
                 generate = provider.generate(
                     instructions=instructions,
@@ -117,16 +128,22 @@ def generate_text_sync(
                     temperature=temperature,
                     max_output_tokens=max_output_tokens,
                     tools=tools,
+                    messages=messages,
+                    trace=trace,
                 )
                 text = await asyncio.wait_for(generate, timeout=timeout_seconds) if timeout_seconds is not None else await generate
                 text = _usable_text(text)
                 if not text:
-                    raise AIServiceUnavailableError(
-                        "Provider returned no usable text.",
-                        retryable=True,
-                        provider=provider_name,
-                        category="empty_output",
+                    has_tool_calls = bool(
+                        (trace is not None and trace.get("tool_calls")) or getattr(provider, "last_tool_calls", None)
                     )
+                    if not has_tool_calls:
+                        raise AIServiceUnavailableError(
+                            "Provider returned no usable text.",
+                            retryable=True,
+                            provider=provider_name,
+                            category="empty_output",
+                        )
                 ai_provider_service.llm.router.record_success(
                     provider_name,
                     model_id=selection.model.model_id,
@@ -155,7 +172,7 @@ def generate_text_sync(
                         {"provider": provider_name, "category": "timeout", "detail": timeout_error.detail}
                     )
                 logger.warning("AI provider timed out: provider=%s timeout_seconds=%s", provider_name, timeout_seconds)
-                if index >= len(attempts) - 1:
+                if index >= len(selections) - 1:
                     break
             except AIServiceUnavailableError as exc:
                 last_error = exc
@@ -176,13 +193,13 @@ def generate_text_sync(
                     exc.category,
                     exc.detail,
                 )
-                if not allows_provider_fallback(exc) or index >= len(attempts) - 1:
+                if not allows_provider_fallback(exc) or index >= len(selections) - 1:
                     break
             except Exception as exc:  # noqa: BLE001
                 last_error = AIServiceUnavailableError(repr(exc), retryable=True, provider=provider_name, category="unexpected")
                 ai_provider_service.llm.router.record_failure(provider_name, last_error, model_id=selection.model.model_id)
                 logger.warning("AI provider failed unexpectedly: provider=%s error=%s", provider_name, repr(exc))
-                if index >= len(attempts) - 1:
+                if index >= len(selections) - 1:
                     break
         if trace is not None:
             trace.update(final_provider=None, final_status="unavailable", output_chars=0)
@@ -200,20 +217,28 @@ async def stream_text(
     max_output_tokens: int | None = None,
     trace: dict[str, Any] | None = None,
     model_request: ModelRequest | None = None,
+    messages: list[dict[str, Any]] | None = None,
 ) -> AsyncIterator[str]:
     from app.intelligence.ai.ai_provider_service import ai_provider_service
 
     last_error: Exception | None = None
     request = model_request or request_for_chat(streaming=True, context_size_estimate=max(1, len(input_text) // 4))
     model_selection_started = perf_counter()
-    attempts = ai_provider_service.llm.model_candidates(request, max_count=max(1, settings.llm_max_fallbacks + 1))
+    selections = ai_provider_service.llm.router.selections(request, max_count=max(1, settings.llm_max_fallbacks + 1))
+
+    # FORCE Bedrock to be primary if configured
+    if settings.llm_provider.strip().lower() == "bedrock":
+        bedrock = [s for s in selections if s.model.provider_id == "bedrock"]
+        others = [s for s in selections if s.model.provider_id != "bedrock"]
+        selections = bedrock + others
+
     model_selection_ms = round((perf_counter() - model_selection_started) * 1000, 2)
     if trace is not None:
         trace["model_selection_ms"] = model_selection_ms
-    if not attempts:
+    if not selections:
         raise AIServiceUnavailableError("No LLM provider is configured.", retryable=False, category="configuration")
 
-    for index, (selection, provider) in enumerate(attempts):
+    for index, selection in enumerate(selections):
         provider_name = selection.model.provider_id
         started = perf_counter()
         first_token_ms: float | None = None
@@ -231,24 +256,17 @@ async def stream_text(
                 if index > 0 and "fallback_from" not in trace and trace["failed_attempts"]:
                     trace["fallback_from"] = trace["failed_attempts"][0].get("provider")
                     trace["fallback_reason"] = trace["failed_attempts"][0].get("detail")
-                if "request_id" in trace:
-                    logger.info(
-                        "ceaser_stream_stage request_id=%s stage=provider_selected provider=%s model=%s fallback_used=%s",
-                        trace["request_id"],
-                        provider_name,
-                        trace.get("model"),
-                        trace.get("fallback_used"),
-                    )
-                    if trace.get("fallback_started"):
-                        logger.info(
-                            "ceaser_stream_stage request_id=%s stage=fallback_started fallback_provider=%s fallback_from=%s fallback_reason=%s",
-                            trace["request_id"],
-                            trace.get("fallback_provider"),
-                            trace.get("fallback_from"),
-                            trace.get("fallback_reason"),
-                        )
-            # Extract tools from model_request if available
             tools = request.tools if request and hasattr(request, 'tools') else None
+
+            try:
+                provider = ai_provider_service.llm.router._provider(selection.model.provider_id)
+            except Exception as e:
+                raise AIServiceUnavailableError(
+                    f"Provider instantiation failed: {str(e)}",
+                    retryable=True,
+                    provider=provider_name,
+                    category="provider_error"
+                )
 
             async for chunk in provider.stream(
                 instructions=instructions,
@@ -257,6 +275,7 @@ async def stream_text(
                 max_output_tokens=max_output_tokens,
                 trace=trace,
                 tools=tools,
+                messages=messages,
             ):
                 if not chunk:
                     continue
@@ -275,12 +294,16 @@ async def stream_text(
                             )
                 yield chunk
             if not yielded_text:
-                raise AIServiceUnavailableError(
-                    "Provider stream returned no usable text.",
-                    retryable=True,
-                    provider=provider_name,
-                    category="empty_output",
+                has_tool_calls = bool(
+                    (trace is not None and trace.get("tool_calls")) or getattr(provider, "last_tool_calls", None)
                 )
+                if not has_tool_calls:
+                    raise AIServiceUnavailableError(
+                        "Provider stream returned no usable text.",
+                        retryable=True,
+                        provider=provider_name,
+                        category="empty_output",
+                    )
             total_ms = (perf_counter() - started) * 1000
             ai_provider_service.llm.router.record_success(
                 provider_name,
@@ -324,7 +347,7 @@ async def stream_text(
                 if trace is not None:
                     trace.update(final_status="interrupted", fallback_blocked_after_output=True)
                 raise
-            if not allows_provider_fallback(exc) or index >= len(attempts) - 1:
+            if not allows_provider_fallback(exc) or index >= len(selections) - 1:
                 break
         except Exception as exc:  # noqa: BLE001
             last_error = AIServiceUnavailableError(repr(exc), retryable=True, provider=provider_name, category="unexpected")
@@ -343,7 +366,7 @@ async def stream_text(
                 if trace is not None:
                     trace.update(final_status="interrupted", fallback_blocked_after_output=True)
                 raise last_error from exc
-            if index >= len(attempts) - 1:
+            if index >= len(selections) - 1:
                 break
 
     if trace is not None:

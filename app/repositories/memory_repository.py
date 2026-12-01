@@ -38,9 +38,8 @@ class MemoryRepository:
         return None
 
     def search(self, query: str, user_id: str | None = None) -> list[Memory]:
-        query_expr = self.db.query(Memory)
-        if user_id:
-            query_expr = query_expr.filter(Memory.user_id == user_id)
-        if query:
-            query_expr = query_expr.filter(Memory.content.ilike(f"%{query}%"))
-        return query_expr.order_by(Memory.created_at.desc()).all()
+        memories = self.list(user_id=user_id)
+        if not query:
+            return memories
+        normalized_query = query.lower()
+        return [m for m in memories if normalized_query in (m.content or "").lower()]

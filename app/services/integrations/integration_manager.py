@@ -21,11 +21,25 @@ class IntegrationManager:
         self.sync_service = IntegrationSyncService()
 
     def providers(self) -> list[dict]:
-        return [provider.definition().model_dump() for provider in self.registry.list()]
+        """List visible integration providers for user-facing catalog.
+
+        Returns only providers with visible=True (default). Hidden providers
+        remain accessible for existing connections and backend dependencies.
+        """
+        return [provider.definition().model_dump() for provider in self.registry.list(visible_only=True)]
 
     def list(self, user_id: str) -> list[dict]:
+        """List user's integrations, showing only visible providers.
+
+        Args:
+            user_id: User ID
+
+        Returns:
+            List of integration records for visible providers
+        """
         records = {record.provider: record for record in self.connections.list(user_id)}
-        return [self._read(provider_id, records.get(provider_id)) for provider_id in self.registry.providers]
+        visible_providers = [p.id for p in self.registry.list(visible_only=True)]
+        return [self._read(provider_id, records.get(provider_id)) for provider_id in visible_providers if provider_id in self.registry.providers]
 
     def status(self, user_id: str, provider_id: str) -> dict:
         provider = self.registry.get(provider_id)

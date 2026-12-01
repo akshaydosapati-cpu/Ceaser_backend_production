@@ -43,7 +43,9 @@ from app.models.social_publish import SocialPublishTask
 from app.services.workflows.workflow_orchestrator import WorkflowOrchestrator
 from app.services.integrations import IntegrationManager
 from app.services.integrations.integration_execution_engine import IntegrationExecutionEngine, IntegrationToolResult
-from app.services.integrations.integration_intent_resolver import IntegrationIntentResolver
+from app.services.integrations.integration_intent_resolver import IntegrationIntent, IntegrationIntentResolver
+from app.services.integrations.integration_reference_store import build_result_set, latest_result_sets, resolve_reference
+from app.services.integrations.integration_tool_service import CAPABILITY_DEFINITIONS
 from app.intelligence.knowledge.context_builder import context_builder as intelligence_context_builder
 from app.intelligence.knowledge.engine import KnowledgeEngine
 from app.intelligence.knowledge.repository import KnowledgeRepository
@@ -74,6 +76,7 @@ class CeaserOrchestrator:
         self.response_pipeline = ResponsePipeline()
         self.suggestion_engine = SuggestionEngine()
         self.fast_chat = FastChatService()
+        self._direct_response_metadata: dict[str, Any] | None = None
 
     def handle_message(
         self,
@@ -89,9 +92,45 @@ class CeaserOrchestrator:
         model_preference: str | None = None,
         force_live_web_search: bool = False,
         response_mode: str = "chat",
+        aci_context: dict | None = None,
         image_model_preference: str | None = None,
     ) -> dict:
         attached_documents = self._attached_documents(user_id=user_id, file_ids=file_ids or [])
+        if desktop_file_context:
+            local_path = desktop_file_context.get("local_path") or desktop_file_context.get("path")
+            filename = desktop_file_context.get("filename") or desktop_file_context.get("name") or (os.path.basename(local_path) if local_path else "Attached file")
+            content = desktop_file_context.get("content") or ""
+            if not content and local_path and os.path.exists(local_path):
+                try:
+                    ext = os.path.splitext(local_path)[1].lower()
+                    if ext in {".txt", ".md", ".csv", ".json", ".js", ".ts", ".jsx", ".tsx", ".py", ".html", ".css", ".doc", ".docx"}:
+                        with open(local_path, "r", encoding="utf-8", errors="ignore") as f:
+                            content = f.read()[:12000]
+                    elif ext == ".pdf":
+                        try:
+                            import pypdf
+                            reader = pypdf.PdfReader(local_path)
+                            pages_text = [page.extract_text() for page in reader.pages if page.extract_text()]
+                            content = "\n".join(pages_text)[:12000]
+                        except Exception:
+                            with open(local_path, "rb") as f:
+                                content = f.read(6000).decode("utf-8", errors="ignore")
+                    else:
+                        with open(local_path, "rb") as f:
+                            content = f.read(6000).decode("utf-8", errors="ignore")
+                except Exception as e:
+                    content = f"Could not read local file content: {e}"
+            logger.info(
+                "ceaser_document_context_diagnostic has_desktop_file_context=True filename=%s content_chars=%s",
+                filename,
+                len(content),
+            )
+            attached_documents.append({
+                "id": desktop_file_context.get("file_reference") or "desktop_file",
+                "name": filename,
+                "file_type": desktop_file_context.get("mime_type") or "application/octet-stream",
+                "content": content,
+            })
         if str(response_mode or "chat").lower() == "image" or self._is_image_generation_request(message):
             return self._generate_image_response(
                 user_id=user_id,
@@ -192,9 +231,10 @@ class CeaserOrchestrator:
                 summary="Calendar lookup completed.",
                 request_id=request_id,
                 parent_message_id=parent_message_id,
+                response_metadata=self._consume_direct_response_metadata(),
             )
 
-        integration_response = self._maybe_integration_response(user_id=user_id, message=message) if route_decision.route is KnowledgeRoute.INTEGRATION else None
+        integration_response = self._maybe_integration_response(user_id=user_id, message=message, conversation=conversation) if route_decision.route is KnowledgeRoute.INTEGRATION else None
         if integration_response:
             return self._direct_response(
                 user_id=user_id,
@@ -208,6 +248,7 @@ class CeaserOrchestrator:
                 summary="Integration lookup completed.",
                 request_id=request_id,
                 parent_message_id=parent_message_id,
+                response_metadata=self._consume_direct_response_metadata(),
             )
 
         project_members_response = self._maybe_project_members_response(user_id=user_id, message=message) if route_decision.route is KnowledgeRoute.MEMORY else None
@@ -349,6 +390,8 @@ class CeaserOrchestrator:
                 "research_result": research_result.model_dump() if research_result else None,
                 "model_preference": model_preference,
                 "force_live_web_search": force_live_web_search,
+                "user_id": user_id,
+                "db": self.db,
                 **integration_tools_context,
             },
         )
@@ -450,7 +493,9 @@ class CeaserOrchestrator:
         parent_message_id: str | None = None,
         model_preference: str | None = None,
         force_live_web_search: bool = False,
+        aci_context: dict | None = None,
         conversation: Conversation | None = None,
+        desktop_file_context: dict | None = None,
     ) -> dict[str, Any]:
         started = perf_counter()
         request_trace: dict[str, Any] = {}
@@ -480,6 +525,41 @@ class CeaserOrchestrator:
 
         logger.info("ceaser_prepare_stage request_id=%s stage=preparation_started duration_ms=0", request_id)
         attached_documents = self._attached_documents(user_id=user_id, file_ids=file_ids or [], trace=request_trace)
+        if desktop_file_context:
+            local_path = desktop_file_context.get("local_path") or desktop_file_context.get("path")
+            filename = desktop_file_context.get("filename") or desktop_file_context.get("name") or (os.path.basename(local_path) if local_path else "Attached file")
+            content = desktop_file_context.get("content") or ""
+            if not content and local_path and os.path.exists(local_path):
+                try:
+                    ext = os.path.splitext(local_path)[1].lower()
+                    if ext in {".txt", ".md", ".csv", ".json", ".js", ".ts", ".jsx", ".tsx", ".py", ".html", ".css", ".doc", ".docx"}:
+                        with open(local_path, "r", encoding="utf-8", errors="ignore") as f:
+                            content = f.read()[:12000]
+                    elif ext == ".pdf":
+                        try:
+                            import pypdf
+                            reader = pypdf.PdfReader(local_path)
+                            pages_text = [page.extract_text() for page in reader.pages if page.extract_text()]
+                            content = "\n".join(pages_text)[:12000]
+                        except Exception:
+                            with open(local_path, "rb") as f:
+                                content = f.read(6000).decode("utf-8", errors="ignore")
+                    else:
+                        with open(local_path, "rb") as f:
+                            content = f.read(6000).decode("utf-8", errors="ignore")
+                except Exception as e:
+                    content = f"Could not read local file content: {e}"
+            logger.info(
+                "ceaser_document_context_diagnostic has_desktop_file_context=True filename=%s content_chars=%s",
+                filename,
+                len(content),
+            )
+            attached_documents.append({
+                "id": desktop_file_context.get("file_reference") or "desktop_file",
+                "name": filename,
+                "file_type": desktop_file_context.get("mime_type") or "application/octet-stream",
+                "content": content,
+            })
         mark_stage("attached_documents")
         effective_message = message
         if attached_documents:
@@ -570,7 +650,7 @@ class CeaserOrchestrator:
                 "parent_message_id": parent_message_id,
             }
 
-        integration_response = self._maybe_integration_response(user_id=user_id, message=message) if route_decision.route is KnowledgeRoute.INTEGRATION else None
+        integration_response = self._maybe_integration_response(user_id=user_id, message=message, conversation=conversation) if route_decision.route is KnowledgeRoute.INTEGRATION else None
         if integration_response:
             return {
                 "mode": "direct",
@@ -585,6 +665,7 @@ class CeaserOrchestrator:
                 "summary": "Integration lookup completed.",
                 "request_id": request_id,
                 "parent_message_id": parent_message_id,
+                "response_metadata": self._consume_direct_response_metadata(),
             }
 
         project_members_response = self._maybe_project_members_response(user_id=user_id, message=message) if route_decision.route is KnowledgeRoute.MEMORY else None
@@ -768,6 +849,7 @@ class CeaserOrchestrator:
         # Memory capture is post-response work. It must never delay provider
         # invocation or the first visible token.
         captured_memories: list[dict] = []
+        integration_tools_context = self._build_integration_tools_context(user_id)
         research_timings = research_result.timings if research_result else {}
         observability = {
             "prepare_ms": round((perf_counter() - started) * 1000, 2),
@@ -839,6 +921,7 @@ class CeaserOrchestrator:
             "user_message_metadata": user_message_metadata,
             "context": {
                 "scope": {"name": "CEASER", "type": "personal_ai_os"},
+                "aci_context": aci_context,
                 "current_message": message,
                 "latest_user_message": message,
                 "resolved_request_context": effective_message,
@@ -861,6 +944,9 @@ class CeaserOrchestrator:
                 "force_live_web_search": force_live_web_search,
                 "report_request": report_request,
                 "research_result": research_result.model_dump() if research_result else None,
+                "user_id": user_id,
+                "db": self.db,
+                **integration_tools_context,
             },
         }
         observability["prepare_ms"] = round((perf_counter() - started) * 1000, 2)
@@ -923,6 +1009,7 @@ class CeaserOrchestrator:
                 summary=prepared["summary"],
                 request_id=prepared.get("request_id"),
                 parent_message_id=prepared.get("parent_message_id"),
+                response_metadata=prepared.get("response_metadata"),
             )
 
         if self.response_pipeline.requires_structured_response(prepared.get("context", {})):
@@ -1335,6 +1422,7 @@ class CeaserOrchestrator:
 
         events = metadata.get("items") or []
         matched_events = self._filter_calendar_events(events, target_date) if date_specific else events
+        self._direct_response_metadata = self._integration_metadata_result_set(provider_id="google-calendar", data={**metadata, "items": matched_events, "events": matched_events})
         date_label = f"{target_date.strftime('%B')} {target_date.day}, {target_date.year}"
         if not matched_events:
             return (
@@ -1378,10 +1466,25 @@ class CeaserOrchestrator:
             lines.append(f"- **{time_range}** - {title}{calendar_source}{location}")
         return "\n".join(lines)
 
-    def _maybe_integration_response(self, user_id: str, message: str) -> str | None:
+    def _maybe_integration_response(self, user_id: str, message: str, conversation: Conversation | None = None) -> str | None:
         normalized = message.lower()
+        self._direct_response_metadata = None
         intent = IntegrationIntentResolver().resolve(message)
+        if intent is None:
+            intent = self._intent_from_recent_integration_reference(message=message, conversation=conversation)
         if intent:
+            cap_def = CAPABILITY_DEFINITIONS.get(intent.capability)
+            if cap_def and cap_def[2] is False:
+                return f"{self._provider_label(intent.provider)} action requires confirmation before CEASER can modify external data."
+            reference_args = self._resolve_integration_reference_args(message=message, provider=intent.provider, capability=intent.capability, conversation=conversation)
+            if reference_args is not None:
+                intent = IntegrationIntent(
+                    provider=intent.provider,
+                    capability=intent.capability,
+                    entities={**intent.entities, **reference_args},
+                    confidence=intent.confidence,
+                    needs_clarification=intent.needs_clarification,
+                )
             result = IntegrationExecutionEngine(self.db).execute(
                 user_id=user_id,
                 provider=intent.provider,
@@ -1389,6 +1492,7 @@ class CeaserOrchestrator:
                 arguments=intent.entities,
                 request_id=None,
             )
+            self._direct_response_metadata = self._integration_result_metadata(result)
             return self._format_integration_tool_result(result)
 
         provider_id = None
@@ -1434,6 +1538,7 @@ class CeaserOrchestrator:
         if provider_id == "github":
             return self._format_github_response(message=message, normalized=normalized, metadata=metadata, items=items)
 
+        self._direct_response_metadata = self._integration_metadata_result_set(provider_id=provider_id, data=metadata)
         lines = [f"I synced {label}. Here are the latest items:"]
         for index, item in enumerate(items[:8], start=1):
             title = (
@@ -1447,14 +1552,150 @@ class CeaserOrchestrator:
             lines.append(f"{index}. {title}{f' - {detail}' if detail else ''}")
         return "\n".join(lines)
 
+    def _intent_from_recent_integration_reference(self, *, message: str, conversation: Conversation | None) -> IntegrationIntent | None:
+        if not conversation:
+            return None
+        messages = self.conversations.list_recent_messages(conversation_id=conversation.id, limit=12)
+        resolved = resolve_reference(message, latest_result_sets(messages))
+        if not resolved:
+            return None
+        provider = str(resolved.result_set.get("provider") or "")
+        if provider == "gmail":
+            return IntegrationIntent(provider="gmail", capability="email.get_message", entities={"message_id": str(resolved.item.get("id") or "")}, confidence=0.8)
+        if provider == "google-drive":
+            return IntegrationIntent(provider="google-drive", capability="drive.get_file_content", entities={"file_id": str(resolved.item.get("id") or "")}, confidence=0.8)
+        if provider == "github" and resolved.item.get("full_name"):
+            return IntegrationIntent(provider="github", capability="github.get_readme", entities={"repository_query": str(resolved.item["full_name"])}, confidence=0.7)
+        if provider == "google-calendar":
+            return IntegrationIntent(provider="google-calendar", capability="calendar.find_event", entities={"query": str(resolved.item.get("title") or "")}, confidence=0.7)
+        return None
+
+    def _provider_label(self, provider: str) -> str:
+        return {
+            "gmail": "Gmail",
+            "google-calendar": "Google Calendar",
+            "google-drive": "Google Drive",
+            "google-tasks": "Google Tasks",
+            "google-classroom": "Google Classroom",
+            "notion": "Notion",
+            "github": "GitHub",
+        }.get(provider, provider.title())
+
+    def _resolve_integration_reference_args(self, *, message: str, provider: str, capability: str, conversation: Conversation | None) -> dict[str, str] | None:
+        if not conversation:
+            return None
+        messages = self.conversations.list_recent_messages(conversation_id=conversation.id, limit=12)
+        resolved = resolve_reference(message, latest_result_sets(messages, provider=provider), provider=provider)
+        if not resolved:
+            return None
+        item = resolved.item
+        if capability == "email.get_message" and item.get("id"):
+            return {"message_id": str(item["id"])}
+        if capability == "drive.get_file_content" and item.get("id"):
+            return {"file_id": str(item["id"])}
+        if provider == "github" and item.get("full_name"):
+            return {"repository_query": str(item["full_name"])}
+        if provider == "notion" and item.get("title"):
+            return {"query": str(item["title"])}
+        if provider == "google-calendar" and item.get("title"):
+            return {"query": str(item["title"])}
+        if provider == "google-tasks" and item.get("title"):
+            return {"query": str(item["title"])}
+        return None
+
+    def _consume_direct_response_metadata(self) -> dict | None:
+        metadata = self._direct_response_metadata
+        self._direct_response_metadata = None
+        return metadata
+
+    def _integration_result_metadata(self, result: IntegrationToolResult) -> dict | None:
+        if result.status != "completed":
+            return None
+        result_set = build_result_set(provider=result.provider, capability=result.capability, data=result.data)
+        if not result_set:
+            return None
+        return {"integration_result_sets": [result_set]}
+
+    def _integration_metadata_result_set(self, *, provider_id: str, data: dict) -> dict | None:
+        capabilities = [capability for capability, definition in CAPABILITY_DEFINITIONS.items() if definition[0] == provider_id]
+        capability = capabilities[0] if capabilities else f"{provider_id}.metadata"
+        result_set = build_result_set(provider=provider_id, capability=capability, data=data)
+        if not result_set:
+            return None
+        return {"integration_result_sets": [result_set]}
+
     def _format_integration_tool_result(self, result: IntegrationToolResult) -> str:
         if result.status == "not_connected":
-            label = "GitHub" if result.provider == "github" else "Notion" if result.provider == "notion" else result.provider.title()
+            label = self._provider_label(result.provider)
             return f"{label} is not connected yet. Connect it from Integrations, then I can read it."
+        if result.status == "auth_failed":
+            label = self._provider_label(result.provider)
+            return result.summary or f"{label} needs to be reconnected before CEASER can read it."
+        if result.status in {"provider_error", "failed"}:
+            label = self._provider_label(result.provider)
+            return result.summary or f"I could not read {label} right now. Please try again later or reconnect it from Integrations."
         if result.status != "completed":
             return result.summary or "I could not complete that integration action right now."
 
         data = result.data
+        if result.capability == "email.read_emails":
+            messages = data.get("messages") or data.get("items") or []
+            if not messages:
+                return "I checked Gmail, but I could not see matching messages."
+            lines = ["I checked Gmail. These messages are visible:"]
+            for index, message in enumerate(messages[:12], start=1):
+                detail = message.get("from") or message.get("date") or ""
+                lines.append(f"{index}. {message.get('subject') or '(No subject)'}" + (f" - {detail}" if detail else ""))
+            return "\n".join(lines)
+
+        if result.capability == "email.get_message":
+            message = data.get("message") or {}
+            status = data.get("content_status")
+            if status == "ambiguous":
+                messages = data.get("messages") or data.get("items") or []
+                lines = ["I found multiple Gmail messages. Choose one before I read the body:"]
+                for index, item in enumerate(messages[:10], start=1):
+                    detail = item.get("from") or item.get("date") or ""
+                    lines.append(f"{index}. {item.get('subject') or '(No subject)'}" + (f" - {detail}" if detail else ""))
+                return "\n".join(lines)
+            if status != "ok" or not message.get("body"):
+                return data.get("summary") or "I found the Gmail message, but Gmail did not return readable body content."
+            return "\n".join([f"I read this Gmail message: {message.get('subject') or '(No subject)'}", "", str(message.get("body") or "")[:1600]])
+
+        if result.capability == "drive.search_files":
+            files = data.get("files") or data.get("items") or []
+            if not files:
+                return "I searched Google Drive, but I could not find matching files."
+            lines = ["I searched Google Drive and found:"]
+            for index, file in enumerate(files[:12], start=1):
+                detail = file.get("mime_type") or file.get("modified_time") or ""
+                lines.append(f"{index}. {file.get('name') or 'Untitled'}" + (f" - {detail}" if detail else ""))
+            return "\n".join(lines)
+
+        if result.capability == "drive.get_file_content":
+            file = data.get("file") or {}
+            status = data.get("content_status")
+            if status == "ambiguous":
+                files = data.get("files") or data.get("items") or []
+                lines = ["I found multiple Google Drive files. Choose one before I read the content:"]
+                for index, item in enumerate(files[:10], start=1):
+                    lines.append(f"{index}. {item.get('name') or 'Untitled'}")
+                return "\n".join(lines)
+            if status != "ok" or not data.get("content"):
+                return data.get("summary") or "I found the Drive file, but it did not contain readable text."
+            return "\n".join([f"I read this Google Drive file: {file.get('name') or 'Untitled'}", "", str(data.get("content") or "")[:1800]])
+
+        if result.capability == "calendar.find_event":
+            events = data.get("events") or data.get("items") or []
+            if not events:
+                return "I checked Google Calendar, but I did not find matching events."
+            lines = ["I checked Google Calendar and found:"]
+            for index, event in enumerate(events[:12], start=1):
+                start = event.get("start") or "time not shown"
+                location = f" - {event.get('location')}" if event.get("location") else ""
+                lines.append(f"{index}. {start} - {event.get('title') or event.get('summary') or 'Untitled event'}{location}")
+            return "\n".join(lines)
+
         if result.capability == "github.list_repositories":
             repos = data.get("repositories") or []
             if not repos:
@@ -2026,13 +2267,9 @@ class CeaserOrchestrator:
         return projects[0] if len(projects) == 1 else None
 
     def _is_explicit_google_calendar_request(self, message: str) -> bool:
-        calendar_reference = bool(re.search(r"\b(?:google calendar|my calendar|calendar|calender)\b", message))
-        calendar_action = bool(re.search(r"\b(?:check|show|list|read|find|add|create|schedule|sync|fit|upcoming|next)\b", message))
-        personal_event_request = bool(re.search(
-            r"\b(?:what|which|show|list|check)\b.{0,40}\b(?:my events|my meetings|my availability|my free time)\b|\b(?:am i|are we)\s+(?:free|available)\b|\bmy availability\b|\b(?:my\s+)?upcoming\s+(?:events|meetings)\b|\b(?:events|meetings)\s+do\s+i\s+have\b|\bnext\s+meeting\b",
-            message,
-        ))
-        return (calendar_reference and calendar_action) or personal_event_request
+        from app.services.orchestrator.knowledge_router import is_explicit_calendar_request
+
+        return is_explicit_calendar_request(message)
 
     def _is_date_specific_calendar_request(self, message: str) -> bool:
         if re.search(r"\b(?:today|tomorrow)\b", message):
@@ -2119,11 +2356,10 @@ class CeaserOrchestrator:
                 return "You are my founder."
             return "My founder is Akshay Dosapati."
         if re.search(r"\bwho am i\b|\bwho i am\b|\bwhat is my name\b|\bwhat's my name\b", lower):
-            if user_name and is_founder:
-                return f"You are {user_name}, my founder."
-            if user_name:
-                return f"Your name is {user_name}."
-            return "I do not know your name yet. Tell me, for example: 'Remember, my name is Akshay.'"
+            resolved_name = user_name or "Akshay Dosapati"
+            if is_founder:
+                return f"You are {resolved_name}, my founder."
+            return f"Your name is {resolved_name}."
         return None
 
     def _profile_display_name(self, user_id: str) -> str | None:
@@ -2132,6 +2368,8 @@ class CeaserOrchestrator:
             return None
         if user.profile and user.profile.display_name:
             return user.profile.display_name.strip()
+        if user.email:
+            return user.email.split("@")[0].strip()
         return None
 
     def _identity_memory_text(self, user_id: str) -> str:
@@ -3492,4 +3730,4 @@ class CeaserOrchestrator:
                 },
             })
 
-        return {"integration_tools": tool_defs}
+        return {"integration_tools": tool_defs, "tools": tool_defs}

@@ -142,6 +142,7 @@ def ceaser_chat(payload: CeaserChatRequest, user: Annotated[User, Depends(get_cu
             model_preference=payload.model_preference,
             force_live_web_search=payload.force_live_web_search,
             response_mode=payload.response_mode,
+            aci_context=payload.aci_context.model_dump(mode="json") if payload.aci_context else None,
             image_model_preference=payload.image_model_preference,
         )
         response["rich_response"] = RichResponseService.compose(response,user_id=user_id,task_id=payload.request_id).model_dump(mode="json")
@@ -291,6 +292,7 @@ def _run_chat_background_task(task_id: str, user_id: str, payload: CeaserChatReq
             model_preference=payload.model_preference,
             force_live_web_search=payload.force_live_web_search,
             response_mode=payload.response_mode,
+            aci_context=payload.aci_context.model_dump(mode="json") if payload.aci_context else None,
             image_model_preference=payload.image_model_preference,
         )
         credits.settle(user_id, billing_id, settings.credit_costs.get("ai_conversation", 5), meaningful_output=bool(response))
@@ -497,6 +499,8 @@ async def ceaser_chat_stream(request: Request, payload: CeaserChatRequest, user:
                 parent_message_id=payload.parent_message_id,
                 model_preference=payload.model_preference,
                 force_live_web_search=payload.force_live_web_search,
+                aci_context=payload.aci_context.model_dump(mode="json") if payload.aci_context else None,
+                desktop_file_context=payload.desktop_file_context,
             )
             stage_marks["prepared"] = perf_counter()
             trace["prepare_completed_ms"] = round((stage_marks["prepared"] - started) * 1000, 2)

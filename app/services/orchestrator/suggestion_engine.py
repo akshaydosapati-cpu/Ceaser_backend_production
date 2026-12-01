@@ -341,6 +341,14 @@ class SuggestionEngine:
             )
         return results
 
+    def _is_story_or_narrative(self, user_query: str, response_text: str) -> bool:
+        combined = f"{user_query}\n{response_text}".lower()
+        story_signals = ["story", "character", "mythology", "ramayana", "mahabharata", "krishna", "ravanasura", "legend", "folklore", "tale", "epic"]
+        study_signals = ["study plan", "exam", "syllabus", "revision plan", "timetable", "test prep"]
+        has_story = any(token in combined for token in story_signals)
+        has_explicit_study = any(token in user_query.lower() for token in study_signals)
+        return has_story and not has_explicit_study
+
     def _validate_suggestions(
         self,
         suggestions: list[SuggestionItem],
@@ -351,6 +359,7 @@ class SuggestionEngine:
         recent_suggestions: list[str],
         max_items: int,
     ) -> tuple[list[SuggestionItem], list[dict[str, str]]]:
+        is_story = self._is_story_or_narrative(user_query, response_text)
         recent_normalized = {self._normalize_key(item) for item in recent_suggestions}
         query_words = set(self._normalize_key(user_query).split())
         response_words = set(self._normalize_key(response_text).split())
@@ -372,6 +381,7 @@ class SuggestionEngine:
                 seen=seen,
                 action_type=suggestion.action_type,
                 allowed_actions=allowed_actions,
+                is_story=is_story,
             )
             if reason:
                 rejected.append({"text": text, "reason": reason})
@@ -401,6 +411,7 @@ class SuggestionEngine:
         seen: list[str],
         action_type: str,
         allowed_actions: set[str],
+        is_story: bool = False,
     ) -> str | None:
         if not normalized:
             return "empty"
@@ -408,6 +419,8 @@ class SuggestionEngine:
             return "banned_prefix"
         if "ceaser" in normalized:
             return "self_reference"
+        if is_story and any(token in normalized for token in ("timetable", "flashcard", "exam")):
+            return "study_prompt_in_story"
         word_count = len(text.split())
         if word_count < 2 or word_count > 10:
             return "invalid_length"
@@ -435,21 +448,22 @@ class SuggestionEngine:
         max_items: int,
     ) -> list[SuggestionItem]:
         combined = f"{user_query}\n{response_text}".lower()
-        if category == "education" and any(token in combined for token in ["study", "exam", "revision", "schedule", "plan"]):
-            pool = [
-                ("Build a study timetable", "create_timetable"),
-                ("Create quiz questions", "generate_questions"),
-                ("Summarize key ideas", "summarize"),
-                ("Explain with examples", "examples"),
-                ("Compare related concepts", "compare"),
-            ]
-        elif category == "education" and any(token in combined for token in ["ramayana", "mahabharata", "krishna", "story", "character", "mythology", "lessons"]):
+        is_story = self._is_story_or_narrative(user_query, response_text)
+        if category == "education" and is_story:
             pool = [
                 ("Summarize the main story", "summarize"),
                 ("List the key traits", "extract"),
                 ("Explain the life lessons", "examples"),
                 ("Compare related characters", "compare"),
                 ("Build a timeline", "create_timeline"),
+            ]
+        elif category == "education" and any(token in combined for token in ["study", "exam", "revision", "schedule", "plan"]):
+            pool = [
+                ("Build a study timetable", "create_timetable"),
+                ("Create quiz questions", "generate_questions"),
+                ("Summarize key ideas", "summarize"),
+                ("Explain with examples", "examples"),
+                ("Compare related concepts", "compare"),
             ]
         elif category == "technology" and any(token in combined for token in ["aws", "azure", "cloud", "pricing", "services"]):
             pool = [
@@ -503,6 +517,7 @@ class SuggestionEngine:
                 seen=seen,
                 action_type=action_type,
                 allowed_actions=allowed_actions,
+                is_story=is_story,
             )
             if reason:
                 continue
@@ -553,6 +568,10 @@ class SuggestionEngine:
             return "business"
         if normalized_subdomain == "writing":
             return "writing"
+
+        # Check for explicit study/exam keywords (strong signal for education)
+        if any(token in text for token in ["study plan", "study schedule", "study timetable", "exam prep", "exam preparation", "test prep"]):
+            return "education"
 
         if any(token in text for token in ["trip", "travel", "itinerary", "flight", "hotel", "visa", "destination"]):
             return "travel"
@@ -605,7 +624,7 @@ class SuggestionEngine:
 
     def _looks_domain_relevant(self, normalized: str, category: str, response_words: set[str]) -> bool:
         category_keywords = {
-            "education": {"timeline", "quiz", "concept", "lesson", "examples", "characters", "ideas"},
+            "education": {"timeline", "quiz", "concept", "lesson", "examples", "characters", "ideas", "story", "traits", "lessons", "mythology", "timetable", "study", "schedule", "exam"},
             "programming": {"code", "tests", "debug", "implementation", "alternatives", "step"},
             "technology": {"pricing", "services", "comparison", "table", "cloud", "architecture", "use", "models", "recommend", "cases"},
             "business": {"plan", "competitors", "pitch", "metrics", "report", "matrix"},

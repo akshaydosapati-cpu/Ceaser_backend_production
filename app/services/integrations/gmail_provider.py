@@ -1,8 +1,14 @@
+from __future__ import annotations
+
+import base64
+from email.message import EmailMessage
+from html import unescape
+import re
+from typing import Any
+
 from app.services.integrations.base_provider import BaseIntegrationProvider
 from app.core.config.settings import settings
 from app.models.integration import Integration
-import base64
-from email.message import EmailMessage
 
 
 class GmailProvider(BaseIntegrationProvider):
@@ -21,38 +27,11 @@ class GmailProvider(BaseIntegrationProvider):
     def get_metadata(self, integration: Integration | None) -> dict:
         if not integration or integration.status != "connected":
             return {"provider": self.id, "status": "not_connected", "items": []}
-        profile = self._safe_google_get(integration, "https://gmail.googleapis.com/gmail/v1/users/me/profile")
-        labels_payload = self._safe_google_get(integration, "https://gmail.googleapis.com/gmail/v1/users/me/labels")
-        messages_payload = self._safe_google_get(
-            integration,
-            "https://gmail.googleapis.com/gmail/v1/users/me/messages",
-            {"maxResults": 8, "q": "newer_than:14d"},
-        )
-        if not messages_payload.get("messages"):
-            messages_payload = self._safe_google_get(
-                integration,
-                "https://gmail.googleapis.com/gmail/v1/users/me/messages",
-                {"maxResults": 8},
-            )
-        messages = []
-        for message in messages_payload.get("messages", [])[:8]:
-            detail = self._safe_google_get(
-                integration,
-                f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{message.get('id')}",
-                {"format": "metadata", "metadataHeaders": ["From", "Subject", "Date"]},
-            )
-            if not detail:
-                continue
-            headers = {header.get("name", "").lower(): header.get("value") for header in detail.get("payload", {}).get("headers", [])}
-            messages.append(
-                {
-                    "id": detail.get("id"),
-                    "from": headers.get("from"),
-                    "subject": headers.get("subject") or "(No subject)",
-                    "date": headers.get("date"),
-                    "snippet": detail.get("snippet"),
-                }
-            )
+        profile = self.google_get(integration, "https://gmail.googleapis.com/gmail/v1/users/me/profile")
+        labels_payload = self.google_get(integration, "https://gmail.googleapis.com/gmail/v1/users/me/labels")
+        messages = self._message_summaries(integration, query="newer_than:14d", max_results=8)
+        if not messages:
+            messages = self._message_summaries(integration, max_results=8)
         labels = labels_payload.get("labels", [])
         return {
             "provider": self.id,
@@ -67,14 +46,168 @@ class GmailProvider(BaseIntegrationProvider):
                 "recent_messages": len(messages),
             },
             "items": messages,
+            "messages": messages,
             "labels": [{"id": label.get("id"), "name": label.get("name"), "type": label.get("type")} for label in labels[:20]],
         }
 
-    def _safe_google_get(self, integration: Integration, url: str, params: dict | None = None) -> dict:
+    def list_messages(self, integration: Integration | None, query: str | None = None, max_results: int = 10) -> dict:
+        if not integration or integration.status != "connected":
+            return {"provider": self.id, "status": "not_connected", "items": []}
+        safe_max = max(1, min(int(max_results or 10), 25))
+        cleaned_query = self._search_query(query)
+        messages = self._message_summaries(integration, query=cleaned_query, max_results=safe_max)
+        return {
+            "provider": self.id,
+            "status": integration.status,
+            "account_email": integration.provider_email,
+            "query": cleaned_query,
+            "items": messages,
+            "messages": messages,
+        }
+
+    def get_message(self, integration: Integration | None, message_id: str | None = None, query: str | None = None) -> dict:
+        if not integration or integration.status != "connected":
+            return {"provider": self.id, "status": "not_connected", "content_status": "not_connected"}
+        resolved_id = (message_id or "").strip() or None
+        matches: list[dict[str, Any]] = []
+        if not resolved_id:
+            matches = self._message_summaries(integration, query=self._search_query(query), max_results=10)
+            if len(matches) != 1:
+                return {
+                    "provider": self.id,
+                    "status": integration.status,
+                    "content_status": "not_found" if not matches else "ambiguous",
+                    "query": self._search_query(query),
+                    "items": matches,
+                    "messages": matches,
+                    "message": None,
+                    "summary": "No matching Gmail message was found." if not matches else "Multiple Gmail messages matched; choose one before I read the body.",
+                }
+            resolved_id = matches[0].get("id")
+        if not resolved_id:
+            return {"provider": self.id, "status": integration.status, "content_status": "missing_id", "message": None}
+
+        detail = self.google_get(
+            integration,
+            f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{resolved_id}",
+            {"format": "full"},
+        )
+        headers = self._headers(detail)
+        body = self._extract_body(detail.get("payload") or {})
+        content_status = "ok" if body else "empty"
+        message = {
+            "id": detail.get("id"),
+            "thread_id": detail.get("threadId"),
+            "from": headers.get("from"),
+            "to": headers.get("to"),
+            "subject": headers.get("subject") or "(No subject)",
+            "date": headers.get("date"),
+            "snippet": detail.get("snippet"),
+            "body": body[:20000],
+            "body_truncated": len(body) > 20000,
+        }
+        return {
+            "provider": self.id,
+            "status": integration.status,
+            "account_email": integration.provider_email,
+            "content_status": content_status,
+            "message": message,
+            "items": [message],
+            "messages": [message],
+            "summary": "Read Gmail message body." if body else "Gmail returned the message, but no readable body content was available.",
+        }
+
+    def _message_summaries(self, integration: Integration, query: str | None = None, max_results: int = 10) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"maxResults": max(1, min(int(max_results or 10), 25))}
+        if query:
+            params["q"] = query
+        messages_payload = self.google_get(
+            integration,
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages",
+            params,
+        )
+        messages = []
+        for message in messages_payload.get("messages", [])[: params["maxResults"]]:
+            detail = self.google_get(
+                integration,
+                f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{message.get('id')}",
+                {"format": "metadata", "metadataHeaders": ["From", "To", "Subject", "Date"]},
+            )
+            if not detail:
+                continue
+            headers = self._headers(detail)
+            messages.append(
+                {
+                    "id": detail.get("id"),
+                    "thread_id": detail.get("threadId"),
+                    "from": headers.get("from"),
+                    "to": headers.get("to"),
+                    "subject": headers.get("subject") or "(No subject)",
+                    "date": headers.get("date"),
+                    "snippet": detail.get("snippet"),
+                }
+            )
+        return messages
+
+    def _headers(self, message: dict[str, Any]) -> dict[str, str]:
+        return {
+            str(header.get("name", "")).lower(): str(header.get("value") or "")
+            for header in (message.get("payload", {}).get("headers", []) or [])
+        }
+
+    def _extract_body(self, payload: dict[str, Any]) -> str:
+        plain_parts: list[str] = []
+        html_parts: list[str] = []
+        self._collect_body_parts(payload, plain_parts, html_parts)
+        if plain_parts:
+            return self._normalize_body("\n\n".join(plain_parts))
+        if html_parts:
+            return self._normalize_body("\n\n".join(self._html_to_text(part) for part in html_parts))
+        return ""
+
+    def _collect_body_parts(self, payload: dict[str, Any], plain_parts: list[str], html_parts: list[str]) -> None:
+        mime_type = str(payload.get("mimeType") or "").lower()
+        body_data = (payload.get("body") or {}).get("data")
+        if body_data:
+            decoded = self._decode_body_data(str(body_data))
+            if decoded:
+                if mime_type == "text/plain":
+                    plain_parts.append(decoded)
+                elif mime_type == "text/html":
+                    html_parts.append(decoded)
+        for part in payload.get("parts") or []:
+            if isinstance(part, dict):
+                self._collect_body_parts(part, plain_parts, html_parts)
+
+    def _decode_body_data(self, data: str) -> str:
         try:
-            return self.google_get(integration, url, params)
-        except Exception as exc:
-            return {"error": str(exc)}
+            padded = data + ("=" * (-len(data) % 4))
+            return base64.urlsafe_b64decode(padded.encode()).decode("utf-8", errors="replace")
+        except Exception:
+            return ""
+
+    def _html_to_text(self, value: str) -> str:
+        value = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", value)
+        value = re.sub(r"(?i)<br\s*/?>", "\n", value)
+        value = re.sub(r"(?i)</p\s*>", "\n\n", value)
+        value = re.sub(r"<[^>]+>", " ", value)
+        return unescape(value)
+
+    def _normalize_body(self, value: str) -> str:
+        value = value.replace("\r\n", "\n").replace("\r", "\n")
+        value = re.sub(r"[ \t]+", " ", value)
+        value = re.sub(r"\n{3,}", "\n\n", value)
+        return value.strip()
+
+    def _search_query(self, query: str | None) -> str | None:
+        cleaned = re.sub(
+            r"\b(?:gmail|email|emails|inbox|message|messages|mail|check|show|list|latest|recent|read|open|summarize|summary|what|does|say|my|me|please|ok)\b",
+            " ",
+            str(query or ""),
+            flags=re.I,
+        )
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" .?!:\"'")
+        return cleaned or None
 
     @staticmethod
     def _raw_message(to: str, subject: str, body: str, *, in_reply_to: str | None = None, attachment_bytes: bytes | None = None, attachment_filename: str | None = None) -> str:

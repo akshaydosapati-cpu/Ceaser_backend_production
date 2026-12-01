@@ -45,7 +45,7 @@ from app.core.database.session import SessionLocal, begin_database_timing, datab
 from app.core.security.supabase_auth import supabase_auth
 from app.intelligence.ai.errors import AIServiceUnavailableError
 from app.intelligence.ai.ai_provider_service import ai_provider_service
-from app.services.automations.automation_worker import automation_worker
+from app.services.automations.automation_worker import automation_worker, _get_automation_worker_enabled
 
 
 logger = logging.getLogger(__name__)
@@ -77,11 +77,23 @@ async def lifespan(app: FastAPI):
         settings.llm_provider_order_raw,
         bool(settings.openai_api_key),
     )
-    automation_worker.start()
+
+    # Determine if automation worker should start
+    # Uses dynamic _get_automation_worker_enabled() which reads os.environ directly
+    enable_worker = _get_automation_worker_enabled()
+
+    if enable_worker:
+        automation_worker.start()
+        logger.info("ceaser_automation_worker started")
+    else:
+        logger.info("ceaser_automation_worker disabled via ENABLE_AUTOMATION_WORKER")
+
     try:
         yield
     finally:
-        await automation_worker.stop()
+        # Only stop worker if it was started
+        if enable_worker:
+            await automation_worker.stop()
         await supabase_auth.close()
         await ai_provider_service.llm.aclose()
 

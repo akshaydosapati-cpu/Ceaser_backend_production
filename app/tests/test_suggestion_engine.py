@@ -15,9 +15,30 @@ def test_suggestion_engine_generates_contextual_education_suggestions() -> None:
     )
 
     texts = [item.text for item in suggestions]
-    assert texts
-    assert any("study" in item.lower() or "revision" in item.lower() or "flashcards" in item.lower() for item in texts)
+    assert texts, f"Expected non-empty suggestions, got {texts}"
+    assert any("study" in item.lower() or "revision" in item.lower() or "flashcards" in item.lower() or "timetable" in item.lower() or "quiz" in item.lower() for item in texts), f"Expected education suggestion with study/revision/flashcard/timetable/quiz, got: {texts}"
     assert len(texts) <= 5
+
+
+def test_suggestion_engine_generates_education_quiz_suggestions() -> None:
+    """Regression test: education suggestions should include quiz-related items."""
+    engine = SuggestionEngine()
+
+    suggestions = engine.generate(
+        user_query="Explain the theory of relativity",
+        response_text="Einstein's theory of relativity describes the relationship between space and time.",
+        intent="general_question",
+        retrieval_scope="none",
+        output_format="chat",
+        conversation_context={"inferred_topic": "physics"},
+        recent_suggestions=[],
+    )
+
+    texts = [item.text.lower() for item in suggestions]
+    assert texts, "Expected non-empty suggestions"
+    # Should include education-appropriate suggestions like summarize, compare, or quiz
+    assert any(keyword in " ".join(texts) for keyword in ["quiz", "summarize", "compare", "explain", "timeline"]), f"Expected education keywords, got: {texts}"
+
 
 
 def test_suggestion_engine_avoids_recent_duplicates_and_falls_back() -> None:

@@ -67,6 +67,7 @@ class CreditService:
             "total_available": wallet.monthly_balance + wallet.bonus_balance + wallet.purchased_balance - wallet.reserved_balance,
             "monthly_allowance": settings.credit_pro_monthly if wallet.plan in {"PRO", "STUDENT_PRO"} else settings.credit_free_monthly,
             "renewal_date": wallet.cycle_end,
+            "early_access": settings.early_access_enabled,
             "referral": {"code": code.code, "link": f"{settings.frontend_app_url.rstrip('/')}/r/{code.code}", "successful": sum(r.status == "rewarded" for r in referrals), "pending": sum(r.status == "pending" for r in referrals), "credits_earned": sum(settings.credit_referral_reward for r in referrals if r.status == "rewarded")},
             "history": [{"id": item.id, "amount": item.amount, "balance_type": item.balance_type, "type": item.transaction_type, "source": item.source, "created_at": item.created_at} for item in recent],
         }
@@ -86,15 +87,17 @@ class CreditService:
             return self._reuse_reservation(existing, workload, allow_existing)
         estimate = max(0, int(estimate if estimate is not None else settings.credit_costs.get(workload, settings.credit_costs.get("agent_workflow", 20))))
         wallet = measured_db_call(self.wallet, perf_counter(), user_id, lock=True)
-        reserved = self.db.execute(
-            update(CreditWallet)
-            .where(CreditWallet.id == wallet.id)
-            .where((CreditWallet.monthly_balance + CreditWallet.bonus_balance + CreditWallet.purchased_balance - CreditWallet.reserved_balance) >= estimate)
-            .values(reserved_balance=CreditWallet.reserved_balance + estimate)
-        )
-        if reserved.rowcount != 1:
-            self.db.rollback()
-            raise InsufficientCreditsError("insufficient_credits")
+        is_early_access = settings.early_access_enabled
+        if not is_early_access:
+            reserved = self.db.execute(
+                update(CreditWallet)
+                .where(CreditWallet.id == wallet.id)
+                .where((CreditWallet.monthly_balance + CreditWallet.bonus_balance + CreditWallet.purchased_balance - CreditWallet.reserved_balance) >= estimate)
+                .values(reserved_balance=CreditWallet.reserved_balance + estimate)
+            )
+            if reserved.rowcount != 1:
+                self.db.rollback()
+                raise InsufficientCreditsError("insufficient_credits")
         reservation = CreditReservation(user_id=user_id, request_id=request_id, workload=workload, estimated_credits=estimate, expires_at=utc_now() + timedelta(minutes=30))
         self.db.add(reservation)
         UsageLedgerService(self.db).start(
@@ -104,7 +107,7 @@ class CreditService:
             operation=workload,
             estimated_cost=0,
             idempotency_key=f"credit:{user_id}:{request_id}",
-            metadata={"credit_estimate": estimate},
+            metadata={"credit_estimate": estimate, "early_access": is_early_access},
         )
         try:
             measured_db_call(self.db.commit, perf_counter())
@@ -127,22 +130,24 @@ class CreditService:
             raise ValueError("Credit reservation not found.")
         wallet = self.wallet(user_id, lock=True)
         charge = min(max(0, int(actual if meaningful_output else 0)), reservation.estimated_credits)
-        wallet.reserved_balance = max(0, wallet.reserved_balance - reservation.estimated_credits)
-        remaining = charge
-        for attr, kind in (("monthly_balance", "MONTHLY"), ("bonus_balance", "BONUS"), ("purchased_balance", "PURCHASED")):
-            taken = min(getattr(wallet, attr), remaining)
-            if taken:
-                setattr(wallet, attr, getattr(wallet, attr) - taken)
-                self._ledger(wallet, -taken, kind, "usage", reservation.workload, request_id)
-                remaining -= taken
-        reservation.settled_credits, reservation.status = charge, "settled"
         event = UsageLedgerService(self.db).start(
             user_id=user_id, request_id=request_id, feature=feature_for_workload(reservation.workload),
             operation=reservation.workload, idempotency_key=f"credit:{user_id}:{request_id}",
         )
+        is_early_access = bool(event.extra_metadata.get("early_access")) if (event and event.extra_metadata and "early_access" in event.extra_metadata) else settings.early_access_enabled
+        if not is_early_access:
+            wallet.reserved_balance = max(0, wallet.reserved_balance - reservation.estimated_credits)
+            remaining = charge
+            for attr, kind in (("monthly_balance", "MONTHLY"), ("bonus_balance", "BONUS"), ("purchased_balance", "PURCHASED")):
+                taken = min(getattr(wallet, attr), remaining)
+                if taken:
+                    setattr(wallet, attr, getattr(wallet, attr) - taken)
+                    self._ledger(wallet, -taken, kind, "usage", reservation.workload, request_id)
+                    remaining -= taken
+        reservation.settled_credits, reservation.status = charge, "settled"
         UsageLedgerService(self.db).complete(
             event, status="completed" if meaningful_output else "empty",
-            metadata={"credit_charge": charge},
+            metadata={"credit_charge": 0 if is_early_access else charge, "workload_cost": charge, "early_access": is_early_access},
         )
         self.db.commit()
         return reservation
@@ -152,13 +157,15 @@ class CreditService:
         if not reservation or reservation.status != "reserved":
             return reservation
         wallet = self.wallet(user_id, lock=True)
-        wallet.reserved_balance = max(0, wallet.reserved_balance - reservation.estimated_credits)
-        reservation.status = "released"
         event = UsageLedgerService(self.db).start(
             user_id=user_id, request_id=request_id, feature=feature_for_workload(reservation.workload),
             operation=reservation.workload, idempotency_key=f"credit:{user_id}:{request_id}",
         )
-        UsageLedgerService(self.db).complete(event, status="released")
+        is_early_access = bool(event.extra_metadata.get("early_access")) if (event and event.extra_metadata and "early_access" in event.extra_metadata) else settings.early_access_enabled
+        if not is_early_access:
+            wallet.reserved_balance = max(0, wallet.reserved_balance - reservation.estimated_credits)
+        reservation.status = "released"
+        UsageLedgerService(self.db).complete(event, status="released", metadata={"early_access": is_early_access})
         self.db.commit()
         return reservation
 

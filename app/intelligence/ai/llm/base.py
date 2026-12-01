@@ -41,6 +41,9 @@ class LLMProvider(ABC):
     async def http_session(self, *, timeout: httpx.Timeout):
         # Timeout remains request-specific while the transport pool is reused.
         yield self.http_client
+
+    last_tool_calls: list[dict[str, Any]] = []
+
     @abstractmethod
     async def generate(
         self,
@@ -50,6 +53,9 @@ class LLMProvider(ABC):
         model: str | None = None,
         temperature: float | None = None,
         max_output_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
+        trace: dict[str, Any] | None = None,
     ) -> str:
         raise NotImplementedError
 
@@ -74,5 +80,6 @@ class LLMProvider(ABC):
         max_output_tokens: int | None = None,
         trace: dict[str, Any] | None = None,
         tools: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[str]:
         raise NotImplementedError

@@ -27,7 +27,11 @@ class GeminiFallbackProvider(LLMProvider):
         model: str | None = None,
         temperature: float | None = None,
         max_output_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
+        trace: dict[str, Any] | None = None,
     ) -> str:
+        self._reject_unsupported_tools(tools)
         data = await self._post(
             instructions=instructions,
             input_text=input_text,
@@ -73,7 +77,10 @@ class GeminiFallbackProvider(LLMProvider):
         model: str | None = None,
         max_output_tokens: int | None = None,
         trace: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[str]:
+        self._reject_unsupported_tools(tools)
         model_name = model or settings.gemini_model
         if not settings.gemini_api_key:
             raise AIServiceUnavailableError("GEMINI_API_KEY is not configured.", retryable=False, provider="gemini", category="configuration")
@@ -146,6 +153,16 @@ class GeminiFallbackProvider(LLMProvider):
         finally:
             if trace is not None:
                 trace["finish_reason"] = {"MAX_TOKENS": "length", "STOP": "stop"}.get(finish_reason, finish_reason.lower() or None)
+
+    @staticmethod
+    def _reject_unsupported_tools(tools: list[dict[str, Any]] | None) -> None:
+        if tools:
+            raise AIServiceUnavailableError(
+                "Gemini adapter does not support explicit tools.",
+                retryable=False,
+                provider="gemini",
+                category="unsupported_tools",
+            )
 
     async def _post(self, *, instructions: str, input_text: str, model: str, temperature: float, max_tokens: int) -> dict[str, Any]:
         if not settings.gemini_api_key:

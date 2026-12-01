@@ -1,7 +1,89 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+import json
+import re
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from app.schemas.rich_response import CeaserRichResponse
+
+
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_ACI_COMMANDS = Literal["page", "topic", "document", "retrieval"]
+_MAX_ACI_CONTEXT_BYTES = 11500
+
+
+def _reject_control_chars(value: str, field_name: str) -> str:
+    if _CONTROL_CHARS.search(value):
+        raise ValueError(f"{field_name} contains unsupported control characters")
+    return value
+
+
+class AciPassage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    page: int = Field(ge=1, le=100000)
+    text: str = Field(min_length=1, max_length=2400)
+
+    @field_validator("text")
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        return _reject_control_chars(value, "passage text")
+
+
+class AciTopic(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    number: int = Field(ge=1, le=10000)
+    title: str = Field(min_length=1, max_length=200)
+    page: int = Field(ge=1, le=100000)
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str) -> str:
+        return _reject_control_chars(value, "topic title")
+
+
+class AciContext(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(min_length=1, max_length=128)
+    fingerprint: str = Field(min_length=64, max_length=64)
+    document_name: str = Field(min_length=1, max_length=200)
+    command: _ACI_COMMANDS
+    query: str = Field(min_length=1, max_length=500)
+    topic: AciTopic | None = None
+    passages: list[AciPassage] = Field(min_length=1, max_length=5)
+
+    @field_validator("session_id", "query")
+    @classmethod
+    def validate_text_fields(cls, value: str, info) -> str:
+        return _reject_control_chars(value, info.field_name)
+
+    @field_validator("fingerprint")
+    @classmethod
+    def validate_fingerprint(cls, value: str) -> str:
+        if not _SHA256.fullmatch(value):
+            raise ValueError("fingerprint must be a SHA-256 hexadecimal digest")
+        return value
+
+    @field_validator("document_name")
+    @classmethod
+    def validate_document_name(cls, value: str) -> str:
+        value = _reject_control_chars(value, "document name")
+        if any(separator in value for separator in ("/", "\\")) or value in {".", ".."}:
+            raise ValueError("document name must be a basename")
+        lowered = value.lower()
+        if any(token in lowered for token in ("api_key", "token", "password", "secret", "bearer")):
+            raise ValueError("document name contains sensitive metadata")
+        return value
+
+    @model_validator(mode="after")
+    def validate_size(self):
+        if len(json.dumps(self.model_dump(mode="json"), ensure_ascii=False).encode("utf-8")) > _MAX_ACI_CONTEXT_BYTES:
+            raise ValueError("ACI context is too large")
+        return self
 
 
 class CeaserChatRequest(BaseModel):
@@ -19,6 +101,7 @@ class CeaserChatRequest(BaseModel):
     model_preference: str | None = None
     force_live_web_search: bool = False
     response_mode: str = "chat"
+    aci_context: AciContext | None = None
     image_model_preference: str | None = None
 
 

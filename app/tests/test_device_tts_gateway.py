@@ -11,27 +11,25 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
 from app.api.voice.elevenlabs_routes import router
 from app.core.config.settings import settings
+from app.core.database.base import Base
 from app.core.database.session import get_db
-from app.main import app
+from app.main import create_app
 from app.models.desktop import DesktopDevice, DesktopRefreshSession
 from app.models.user import User
 from app.services.desktop_auth_service import create_desktop_access_token
 
 
-# Override get_db dependency for testing
+test_engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+
+
 def override_get_db():
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-
-    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
-    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-
-    from app.core.database.base import Base
-    import app.models
-    Base.metadata.create_all(bind=engine)
-
     db = TestingSessionLocal()
     try:
         yield db
@@ -39,6 +37,8 @@ def override_get_db():
         db.close()
 
 
+Base.metadata.create_all(bind=test_engine)
+app = create_app()
 app.dependency_overrides[get_db] = override_get_db
 
 
@@ -49,15 +49,8 @@ def client():
 
 @pytest.fixture
 def db_session():
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-
-    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
-    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-
-    from app.core.database.base import Base
-    import app.models
-    Base.metadata.create_all(bind=engine)
+    Base.metadata.drop_all(bind=test_engine)
+    Base.metadata.create_all(bind=test_engine)
 
     db = TestingSessionLocal()
 

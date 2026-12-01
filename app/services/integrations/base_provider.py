@@ -19,6 +19,7 @@ class BaseIntegrationProvider(ABC):
     scopes: list[str]
     auth_url: str
     token_url: str
+    visible: bool = True  # Catalog visibility flag
 
     @property
     def permissions(self) -> list[str]:

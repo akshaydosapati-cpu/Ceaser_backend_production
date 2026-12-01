@@ -40,12 +40,22 @@ def get_device_from_token(authorization: str, db: Session) -> dict:
         raise HTTPException(status_code=401, detail="Missing device authorization")
     token = authorization.split(" ", 1)[1]
     payload = verify_desktop_access_token(token)
-    if not payload or not payload.get("sub") or not payload.get("device_id"):
+
+    # If payload is None, check if it's due to expiration
+    if payload is None:
+        from app.services.desktop_auth_service import parse_desktop_access_token
+        parsed = parse_desktop_access_token(token)
+        if parsed and int(parsed.get("exp") or 0) < int(time.time()):
+            raise HTTPException(status_code=401, detail="Device session expired")
+        raise HTTPException(status_code=401, detail="Invalid device session")
+
+    if not payload.get("sub") or not payload.get("device_id"):
         raise HTTPException(status_code=401, detail="Invalid device session")
     device_id = payload.get("device_id")
     user_id = payload.get("sub")
 
     # Verify device exists and is not revoked
+    from datetime import timezone
     from app.models.desktop import DesktopDevice
     from app.services.desktop_auth_service import utc_now
 
@@ -55,14 +65,13 @@ def get_device_from_token(authorization: str, db: Session) -> dict:
     ).first()
     if not device:
         raise HTTPException(status_code=401, detail="Device not found")
-    if device.revoked_at and device.revoked_at < utc_now():
-        raise HTTPException(status_code=403, detail="Device has been revoked")
-
-    # Check session expiration
-    exp = int(payload.get("exp") or 0)
-    now = int(time.time())
-    if exp and now >= exp:
-        raise HTTPException(status_code=401, detail="Device session expired")
+    if device.revoked_at:
+        # Ensure revoked_at is timezone-aware for comparison
+        revoked_at = device.revoked_at
+        if revoked_at.tzinfo is None:
+            revoked_at = revoked_at.replace(tzinfo=timezone.utc)
+        if revoked_at < utc_now():
+            raise HTTPException(status_code=403, detail="Device has been revoked")
 
     return payload
 

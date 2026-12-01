@@ -1,0 +1,73 @@
+# Environment and secrets
+.env
+.env.*
+*.env
+*.env.local
+*.env.*.local
+
+# Virtual environments
+.venv
+venv
+.env/
+__pycache__/
+
+# IDE and editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Git metadata
+.git
+.gitignore
+
+# Test and development files
+pytest_cache
+pytest/
+.pytest_cache/
+tests/
+test_*.py
+*_test.py
+
+# Documentation
+*.md
+docs/
+README*
+*.txt
+
+# Logs and temporary files
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+
+# Build artifacts
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Local storage
+storage/uploads/
+*.sqlite
+*.db
+
+# Alembic and migration files (should use external DB)
+alembic/versions/
+
+# Docker files (don't include in image)
+Dockerfile*
+docker-compose*.yml
+.dockerignore
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Local IDE and project config
+.pyright/
+.pytest_cache/

@@ -195,6 +195,11 @@ def create_desktop_access_token(user: User, device_id: str) -> str:
 
 
 def verify_desktop_access_token(token: str) -> dict[str, Any] | None:
+    """Verify device access token and return payload, or None if invalid.
+
+    Note: Expired tokens return None (indistinguishable from invalid).
+    Callers should check token.exp separately if they need to distinguish expiration.
+    """
     if not token.startswith("cdat."):
         return None
     try:
@@ -205,6 +210,22 @@ def verify_desktop_access_token(token: str) -> dict[str, Any] | None:
         payload = json.loads(_b64decode(body).decode("utf-8"))
         if payload.get("typ") != "desktop_access" or int(payload.get("exp") or 0) < int(utc_now().timestamp()):
             return None
+        return payload
+    except Exception:
+        return None
+
+
+def parse_desktop_access_token(token: str) -> dict[str, Any] | None:
+    """Parse device access token without verification to extract exp for expiration detection.
+
+    Returns payload dict even if expired/invalid, for diagnostics.
+    Returns None if token format is completely invalid.
+    """
+    if not token.startswith("cdat."):
+        return None
+    try:
+        _, body, _ = token.split(".", 2)
+        payload = json.loads(_b64decode(body).decode("utf-8"))
         return payload
     except Exception:
         return None

@@ -1,3 +1,4 @@
+from app.core.config.settings import settings
 from app.intelligence.ai.model_router.models import ModelRequest, RoutingPolicy, Workload
 from app.intelligence.ai.model_router.router import ModelRouter
 from app.intelligence.ai.model_router.registry import ModelRegistry
@@ -36,7 +37,12 @@ def test_dataset_lookup_is_explicit_only() -> None:
     ) is True
 
 
-def test_model_router_reuses_provider_adapter() -> None:
+def test_model_router_reuses_provider_adapter(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "openai_api_key", "test-key")
+    monkeypatch.setattr(settings, "groq_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "nvidia_api_key", "")
+    monkeypatch.setattr(settings, "huggingface_api_key", "")
     created: list[object] = []
 
     def factory() -> object:
@@ -56,6 +62,6 @@ def test_model_router_reuses_provider_adapter() -> None:
     first = router.model_candidates(request, max_count=1)
     second = router.model_candidates(request, max_count=1)
 
-    assert first and second
+    assert first and second, f"Expected non-empty candidates but got: first={first}, second={second}"
     assert first[0][1] is second[0][1]
     assert len(created) == 1

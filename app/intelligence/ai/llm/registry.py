@@ -1,13 +1,21 @@
 from __future__ import annotations
 
+import logging
+
 from app.core.config.settings import settings
 from app.intelligence.ai.llm.base import LLMProvider
 from app.intelligence.ai.model_router import ModelRequest, ModelRouter
 
 
+logger = logging.getLogger(__name__)
+
+
 class LLMRegistry:
     def __init__(self) -> None:
+        logger.info("🔍 LLMRegistry.__init__() starting...")
         self.router = ModelRouter()
+        logger.info("🔍 LLMRegistry.__init__() completed")
+        logger.info("🔍 PROVIDER_FACTORIES in registry: %s", list(self.router.provider_factories.keys()))
 
     def candidates(self, max_count: int = 2, request: ModelRequest | None = None) -> list[tuple[str, LLMProvider]]:
         return [(name, provider) for name, provider in self.router.candidates(max_count=max_count, request=request)]
