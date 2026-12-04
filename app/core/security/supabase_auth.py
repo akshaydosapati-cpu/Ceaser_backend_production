@@ -53,33 +53,11 @@ class SupabaseAuth:
                     continue
                 logger.warning("supabase_request_failed path=%s elapsed_ms=%.1f exception_class=%s", path, elapsed_ms, type(e).__name__)
                 raise
-        except httpx.ConnectError as e:
-            elapsed_ms = (perf_counter() - start_time) * 1000
-            exc_cause_class = type(e.__cause__).__name__ if e.__cause__ else "none"
-            logger.warning("supabase_request_connect_error path=%s elapsed_ms=%.1f exception_class=%s cause=%s", path, elapsed_ms, type(e).__name__, exc_cause_class)
-            raise
-        except httpx.PoolTimeout as e:
-            elapsed_ms = (perf_counter() - start_time) * 1000
-            logger.warning("supabase_request_pool_timeout path=%s elapsed_ms=%.1f exception_class=%s", path, elapsed_ms, type(e).__name__)
-            raise
-        except httpx.ReadTimeout as e:
-            elapsed_ms = (perf_counter() - start_time) * 1000
-            logger.warning("supabase_request_read_timeout path=%s elapsed_ms=%.1f exception_class=%s", path, elapsed_ms, type(e).__name__)
-            raise
-        except httpx.RequestError as e:
-            elapsed_ms = (perf_counter() - start_time) * 1000
-            exc_cause_class = type(e.__cause__).__name__ if e.__cause__ else "none"
-            logger.warning("supabase_request_error path=%s elapsed_ms=%.1f exception_class=%s cause=%s", path, elapsed_ms, type(e).__name__, exc_cause_class)
-            raise
-        except Exception as e:
-            elapsed_ms = (perf_counter() - start_time) * 1000
-            exc_cause_class = type(e.__cause__).__name__ if e.__cause__ else "none"
-            logger.warning("supabase_request_exception path=%s elapsed_ms=%.1f exception_class=%s cause=%s", path, elapsed_ms, type(e).__name__, exc_cause_class)
-            raise
 
     async def close(self) -> None:
         if self._client is not None and not self._client.is_closed:
             await self._client.aclose()
+
     @property
     def supabase_url(self) -> str | None:
         return settings.supabase_url
