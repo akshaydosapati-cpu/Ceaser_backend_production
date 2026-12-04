@@ -3687,6 +3687,9 @@ class CeaserOrchestrator:
         return None
 
     def _maybe_dispatch_local_bolt(self, *, user_id: str, message: str, request_id: str | None) -> dict | None:
+        lower_msg = message.lower()
+        if any(w in lower_msg for w in ["compare", "comparison", "table", "difference", "explain", "what", "how", "why", "list", "python", "java"]):
+            return None
         selection = self.specialist_agents.select(message)
         if selection.route != "SPECIALIST" or "bolt" not in selection.agent_ids:
             return None
