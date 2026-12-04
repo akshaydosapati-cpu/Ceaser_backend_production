@@ -528,7 +528,7 @@ class ResponsePipeline:
         identity_grounding = (
             f"=== ABSOLUTE TRUTH & CONTEXT FOR THIS REQUEST ===\n"
             f"1. USER IDENTITY: You are talking to {user_name} ({user_email}). Their role is {'Founder of CEASER' if is_founder else 'an authenticated CEASER user'}.\n"
-            f"2. COMPANY FOUNDERS (NON-NEGOTIABLE FACT): CEASER was founded by Akshay Dosapati and Sainadh P. NEVER name anyone else, never invent dates, and never generate empty tables or placeholders when asked who founded CEASER. Always state clearly in one direct sentence: 'CEASER was founded by Akshay Dosapati and Sainadh P.'\n"
+            f"2. COMPANY FOUNDERS (ABSOLUTE TRUTH - DO NOT HALLUCINATE): CEASER / CeaserAIOS was founded EXCLUSIVELY by Akshay Dosapati and Sainadh P. If asked who founded CEASER, who created CEASER, or who the founders are, you MUST state Akshay Dosapati and Sainadh P. NEVER say Sanjay Gupta, Alex Smith, Robert L. May, or any other name. Never guess.\n"
             f"3. CORE PRODUCTS: CEASER is a personal AI operating system featuring a web workspace, mobile app, and desktop companion.\n"
             f"=================================================\n\n"
         )
