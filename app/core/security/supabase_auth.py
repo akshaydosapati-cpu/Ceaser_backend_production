@@ -1,6 +1,7 @@
 import asyncio
 import httpx
 import logging
+from random import uniform
 from time import perf_counter
 from urllib.parse import urlencode
 
@@ -30,17 +31,28 @@ class SupabaseAuth:
         return self._client
 
     async def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
-        start_time = perf_counter()
-        try:
-            async with asyncio.timeout(self._request_deadline_seconds):
-                response = await self._http_client().request(method, f"{self.supabase_url}{path}", **kwargs)
-            elapsed_ms = (perf_counter() - start_time) * 1000
-            logger.debug("supabase_request_complete path=%s elapsed_ms=%.1f status=%s", path, elapsed_ms, response.status_code)
-            return response
-        except asyncio.TimeoutError as e:
-            elapsed_ms = (perf_counter() - start_time) * 1000
-            logger.warning("supabase_request_timeout path=%s elapsed_ms=%.1f exception_class=%s", path, elapsed_ms, type(e).__name__)
-            raise
+        max_retries = 2
+        backoff_factor = 0.4
+        for attempt in range(max_retries + 1):
+            start_time = perf_counter()
+            try:
+                async with asyncio.timeout(self._request_deadline_seconds):
+                    response = await self._http_client().request(method, f"{self.supabase_url}{path}", **kwargs)
+                elapsed_ms = (perf_counter() - start_time) * 1000
+                logger.debug("supabase_request_complete path=%s elapsed_ms=%.1f status=%s", path, elapsed_ms, response.status_code)
+                return response
+            except (asyncio.TimeoutError, httpx.RequestError, Exception) as e:
+                elapsed_ms = (perf_counter() - start_time) * 1000
+                is_retryable = isinstance(e, (asyncio.TimeoutError, httpx.ConnectError, httpx.ReadTimeout, httpx.PoolTimeout)) or (
+                    isinstance(e, httpx.HTTPStatusError) and e.response.status_code >= 500
+                )
+                if attempt < max_retries and is_retryable:
+                    sleep_duration = backoff_factor * (2 ** attempt) + uniform(0, 0.1)
+                    logger.warning("supabase_request_retry path=%s attempt=%d/%d exception_class=%s sleeping_ms=%.1f", path, attempt + 1, max_retries, type(e).__name__, sleep_duration * 1000)
+                    await asyncio.sleep(sleep_duration)
+                    continue
+                logger.warning("supabase_request_failed path=%s elapsed_ms=%.1f exception_class=%s", path, elapsed_ms, type(e).__name__)
+                raise
         except httpx.ConnectError as e:
             elapsed_ms = (perf_counter() - start_time) * 1000
             exc_cause_class = type(e.__cause__).__name__ if e.__cause__ else "none"
