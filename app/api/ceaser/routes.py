@@ -174,9 +174,12 @@ def ceaser_chat(payload: CeaserChatRequest, user: Annotated[User, Depends(get_cu
 
 
 def _maybe_desktop_fast_response(payload: CeaserChatRequest) -> dict | None:
-    if payload.source != "desktop_companion" or not payload.voice:
+    is_mobile_or_desktop = payload.source in ("desktop_companion", "mobile_app")
+    if not is_mobile_or_desktop:
         return None
-    if payload.conversation_id or payload.file_ids:
+    if payload.source == "desktop_companion" and not payload.voice:
+        return None
+    if payload.file_ids:
         return None
     message = (payload.original_message or payload.message or "").strip()
     if not message:
@@ -193,26 +196,32 @@ def _maybe_desktop_fast_response(payload: CeaserChatRequest) -> dict | None:
         return None
     started = perf_counter()
     instructions = (
-        "You are CEASER Desktop Companion. Answer the user's voice question directly and quickly. "
-        "Keep the response concise, accurate, and useful for spoken playback. "
-        "Use short paragraphs or bullets only when helpful. "
+        "You are CEASER AI, an advanced personal assistant. Answer the user's question directly, clearly, and concisely. "
+        "Format tables with Markdown when requested. "
         "Do not mention backend, providers, sources, or implementation. "
-        "Maximum 180 words."
+        "Maximum 1500 words."
     )
     trace: dict[str, object] = {}
-    response = generate_text_sync(
-        instructions=instructions,
-        input_text=message,
-        temperature=0.35,
-        max_output_tokens=300,
-        model_request=request_for_chat(context_size_estimate=max(1, len(message) // 4)),
-        attempt_timeout_seconds=5.0,
-        overall_timeout_seconds=12.0,
-        trace=trace,
-    ).strip()
+    try:
+        response = generate_text_sync(
+            instructions=instructions,
+            input_text=message,
+            temperature=0.35,
+            max_output_tokens=1500,
+            model_request=request_for_chat(context_size_estimate=max(1, len(message) // 4)),
+            attempt_timeout_seconds=8.0,
+            overall_timeout_seconds=15.0,
+            trace=trace,
+        ).strip()
+    except Exception:
+        return None
+
+    if not response:
+        return None
+
     elapsed_ms = round((perf_counter() - started) * 1000, 2)
     logger.info(
-        "ceaser_desktop_fast_response request_id=%s elapsed_ms=%s input_chars=%s output_chars=%s",
+        "ceaser_fast_response request_id=%s elapsed_ms=%s input_chars=%s output_chars=%s",
         payload.request_id,
         elapsed_ms,
         len(message),
@@ -220,15 +229,15 @@ def _maybe_desktop_fast_response(payload: CeaserChatRequest) -> dict | None:
     )
     return {
         "scope": "desktop_fast_ai",
-        "conversation_id": None,
+        "conversation_id": payload.conversation_id,
         "selected_agents": ["Ceaser"],
         "contributions": [],
-        "contribution_summary": "Desktop fast response generated.",
+        "contribution_summary": "Fast response generated via Bedrock.",
         "memories_used": [],
         "research": None,
         "workflow": None,
         "context_summary": {
-            "retrieval_scope": "desktop_fast_ai",
+            "retrieval_scope": "fast_ai",
             "retrieval_sources": ["none"],
             "retrieval_time_ms": 0,
             "context_build_ms": 0,
@@ -241,6 +250,7 @@ def _maybe_desktop_fast_response(payload: CeaserChatRequest) -> dict | None:
         },
         "suggestions": [],
         "response": response,
+        "rich_response": None,
     }
 
 
