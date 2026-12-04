@@ -87,9 +87,10 @@ class LocalBoltDispatcher:
         return BoltCodingPlan.model_validate(json.loads(text[start:end + 1]))
 
     @staticmethod
-    def _project_name(prompt: str, context: dict) -> str:
-        if context.get("display_name"):
-            return str(context["display_name"])
+    def _project_name(prompt: str, context: dict | None) -> str:
+        ctx = context or {}
+        if ctx.get("display_name"):
+            return str(ctx["display_name"])
         text = re.sub(r"\b(build|create|develop|make|add|implement|please|me|a|an|modern|new)\b", " ", prompt, flags=re.I)
         text = re.sub(r"\b(website|site|application|app|project)\b.*$", " project", text, flags=re.I)
         clean = " ".join(text.split()).strip(" .")
