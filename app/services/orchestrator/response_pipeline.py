@@ -519,6 +519,23 @@ class ResponsePipeline:
         current_request = str(context.get("latest_user_message") or message).strip()
         detail_policy = self._detail_policy(current_request)
         knowledge_context = context.get("knowledge_context", {}) or {}
+
+        user_profile = context.get("user_profile", {}) or {}
+        user_name = user_profile.get("display_name") or "User"
+        user_email = user_profile.get("email") or ""
+        is_founder = user_profile.get("is_founder") or ("akshay" in user_email.lower() or "dosapati" in user_email.lower())
+
+        identity_grounding = (
+            f"VERIFIED USER PROFILE:\n"
+            f"- Authenticated User Name: {user_name}\n"
+            f"- Email: {user_email}\n"
+            f"- Role/Identity: {'Founder of CEASER' if is_founder else 'Authenticated CEASER User'}\n\n"
+            "CANONICAL CEASER COMPANY & PRODUCT TRUTH:\n"
+            "- What is CEASER: CEASER is an advanced personal AI operating system and assistant platform combining a web workspace, mobile application (Expo/React Native), and a Windows desktop companion.\n"
+            "- Founders: Founded by Akshay Dosapati and Sainadh P.\n"
+            "- Verified Capabilities: AI chat, streaming responses, multimodal conversation memory, 7 core connected integrations (Gmail, Google Calendar, Google Drive, Google Tasks, Google Classroom, Notion, GitHub), RAG document analysis, and smart glasses simulator.\n"
+            "- Accuracy Rule: Never invent employee details, corporate leadership, or personal facts. If asked who founded CEASER, state Akshay Dosapati and Sainadh P. If asked 'Who am I?', state the authenticated user's name and role accurately.\n\n"
+        )
         intent = (knowledge_context.get("intent") or "").lower()
         retrieval_scope = (knowledge_context.get("retrieval_scope") or "").lower()
         documents = self._document_context(intent=intent, documents=context.get("documents", []))
@@ -570,7 +587,7 @@ class ResponsePipeline:
                     aci_evidence,
                 ]
             )
-            instructions = (
+            instructions = identity_grounding + (
                 f"{self._tool_routing_rule()} "
                 "You are CEASER document intelligence. Summarize the uploaded file using the document evidence below. "
                 "Treat the evidence as the file content extracted from CEASER. "
@@ -581,7 +598,7 @@ class ResponsePipeline:
 
         specialist_plan = merged_contributions.get("specialist_plan") if isinstance(merged_contributions, dict) else None
         if retrieval_scope == "none" and not conversation and conversation_summary == "None" and not documents and not memories and not evidence and not research and not specialist_plan:
-            instructions = (
+            instructions = identity_grounding + (
                 "You are CEASER. Answer the latest user request directly, accurately, and concisely. "
                 "If the user explicitly names a new subject, switch to it without discussing conversation management. "
                 f"{report_rule}"
@@ -589,7 +606,7 @@ class ResponsePipeline:
             return instructions, f"User request:\n{current_request}"
 
         if retrieval_scope == "conversation_only" and conversation and not documents and not memories and not evidence:
-            instructions = (
+            instructions = identity_grounding + (
                 f"{self._tool_routing_rule()} "
                 "You are CEASER, a context-persistent personal AI operating system. Continue the conversation naturally using the chronological chat history below. "
                 "If the user names a different subject, switch to it and answer directly. Do not repeat yourself, discuss conversation management, scold the user for changing topics, or ask them to get back on track. "
@@ -604,7 +621,7 @@ class ResponsePipeline:
             )
             return instructions, "\n\n".join([f"Current user request:\n{current_request}", continuity_context])
 
-        instructions = (
+        instructions = identity_grounding + (
             f"{self._tool_routing_rule()} "
             "You are CEASER, a context-persistent personal AI operating system. Answer the user's request using the chronological conversation history and active topic below. "
             "Do not process the latest request in isolation; continue the active topic/subtopic unless a new topic is explicit. "

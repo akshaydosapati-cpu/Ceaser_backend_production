@@ -364,6 +364,14 @@ class CeaserOrchestrator:
         # Build integration tools context for LLM tool calling
         integration_tools_context = self._build_integration_tools_context(user_id)
 
+        user_obj = self.db.query(User).filter(User.id == user_id).first()
+        user_profile = {
+            "id": user_id,
+            "email": user_obj.email if user_obj else None,
+            "display_name": (user_obj.profile.display_name if user_obj and hasattr(user_obj, 'profile') and user_obj.profile else None) or (user_obj.email.split('@')[0] if user_obj and user_obj.email else "User"),
+            "is_founder": user_obj and user_obj.email and ("akshay" in user_obj.email.lower() or "dosapati" in user_obj.email.lower()),
+        }
+
         final_response = self.response_pipeline.generate(
             message=message,
             context={
@@ -392,6 +400,7 @@ class CeaserOrchestrator:
                 "force_live_web_search": force_live_web_search,
                 "user_id": user_id,
                 "db": self.db,
+                "user_profile": user_profile,
                 **integration_tools_context,
             },
         )
