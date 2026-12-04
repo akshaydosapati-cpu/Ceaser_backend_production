@@ -526,15 +526,11 @@ class ResponsePipeline:
         is_founder = user_profile.get("is_founder") or ("akshay" in user_email.lower() or "dosapati" in user_email.lower())
 
         identity_grounding = (
-            f"VERIFIED USER PROFILE:\n"
-            f"- Authenticated User Name: {user_name}\n"
-            f"- Email: {user_email}\n"
-            f"- Role/Identity: {'Founder of CEASER' if is_founder else 'Authenticated CEASER User'}\n\n"
-            "CANONICAL CEASER COMPANY & PRODUCT TRUTH:\n"
-            "- What is CEASER: CEASER is an advanced personal AI operating system and assistant platform combining a web workspace, mobile application (Expo/React Native), and a Windows desktop companion.\n"
-            "- Founders: Founded by Akshay Dosapati and Sainadh P.\n"
-            "- Verified Capabilities: AI chat, streaming responses, multimodal conversation memory, 7 core connected integrations (Gmail, Google Calendar, Google Drive, Google Tasks, Google Classroom, Notion, GitHub), RAG document analysis, and smart glasses simulator.\n"
-            "- Accuracy Rule: Never invent employee details, corporate leadership, or personal facts. If asked who founded CEASER, state Akshay Dosapati and Sainadh P. If asked 'Who am I?', state the authenticated user's name and role accurately.\n\n"
+            f"=== ABSOLUTE TRUTH & CONTEXT FOR THIS REQUEST ===\n"
+            f"1. USER IDENTITY: You are talking to {user_name} ({user_email}). Their role is {'Founder of CEASER' if is_founder else 'an authenticated CEASER user'}.\n"
+            f"2. COMPANY FOUNDERS (NON-NEGOTIABLE FACT): CEASER was founded by Akshay Dosapati and Sainadh P. NEVER name anyone else, never invent dates, and never generate empty tables or placeholders when asked who founded CEASER. Always state clearly in one direct sentence: 'CEASER was founded by Akshay Dosapati and Sainadh P.'\n"
+            f"3. CORE PRODUCTS: CEASER is a personal AI operating system featuring a web workspace, mobile app, and desktop companion.\n"
+            f"=================================================\n\n"
         )
         intent = (knowledge_context.get("intent") or "").lower()
         retrieval_scope = (knowledge_context.get("retrieval_scope") or "").lower()
